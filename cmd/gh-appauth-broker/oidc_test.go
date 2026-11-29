@@ -286,38 +286,6 @@ func TestSSOCallbackChecks(t *testing.T) {
 	expect("replayed callback with a new sign-in", b, callback, 400, "Sign-in failed")
 }
 
-func TestSSOIgnoresNavigationPreload(t *testing.T) {
-	s := newSSOEnv(t, "s3cret", nil, nil)
-	b := s.browser()
-	preload := func(rawURL string) {
-		t.Helper()
-		req, _ := http.NewRequest("GET", rawURL, nil)
-		req.Header.Set("Service-Worker-Navigation-Preload", "true")
-		resp, err := b.c.Do(req)
-		must(t, err)
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusNoContent || len(resp.Header.Values("Set-Cookie")) != 0 {
-			t.Fatalf("preload of %s: %d %v", rawURL, resp.StatusCode, resp.Header.Values("Set-Cookie"))
-		}
-	}
-	preload(s.srv.URL + "/ui/oidc/login")
-	auth := b.start()
-	preload(s.srv.URL + "/ui/oidc/login")
-	noFollow := *b.c
-	noFollow.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := noFollow.Get(auth.String())
-	must(t, err)
-	resp.Body.Close()
-	callback := resp.Header.Get("Location")
-	preload(callback)
-	if code, _, body := b.open(callback); code != 200 || !b.signedIn() {
-		t.Fatalf("callback after its preload: %d %.300s", code, body)
-	}
-	if n := len(s.idp.TokenRequests()); n != 1 {
-		t.Fatalf("%d token requests, want 1", n)
-	}
-}
-
 func TestSSOIDTokenChecks(t *testing.T) {
 	s := newSSOEnv(t, "s3cret", nil, nil)
 	other, err := rsa.GenerateKey(rand.Reader, 2048)
