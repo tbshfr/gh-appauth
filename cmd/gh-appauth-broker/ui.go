@@ -270,8 +270,8 @@ func (u *ui) mount(mux *http.ServeMux) {
 	mux.Handle("POST /ui/login", u.headers(http.HandlerFunc(u.login)))
 	mux.Handle("POST /ui/logout", u.authed(u.logout))
 	if u.b.sso != nil {
-		mux.Handle("GET /ui/oidc/login", u.headers(http.HandlerFunc(u.oidcLogin)))
-		mux.Handle("GET "+oidcCallbackPath, u.headers(http.HandlerFunc(u.oidcCallback)))
+		mux.Handle("GET /ui/oidc/login", u.headers(ignorePreload(u.oidcLogin)))
+		mux.Handle("GET "+oidcCallbackPath, u.headers(ignorePreload(u.oidcCallback)))
 	}
 
 	mux.Handle("GET /ui/{$}", u.authed(u.dashboard))

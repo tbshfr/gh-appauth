@@ -227,6 +227,20 @@ func (u *ui) setOIDCCookie(w http.ResponseWriter, r *http.Request, value string,
 		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: u.b.viaHTTPS(r)})
 }
 
+// ignorePreload answers the copy of a navigation that sw.js's navigation
+// preload sends. The browser sends it even for paths the worker leaves to the
+// network, and then fetches the page again, so acting on both would redeem the
+// one-time code twice (invalid_grant) or replace the flow cookie.
+func ignorePreload(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Service-Worker-Navigation-Preload") != "" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		h(w, r)
+	}
+}
+
 func (u *ui) oidcLogin(w http.ResponseWriter, r *http.Request) {
 	if u.session(r) != nil {
 		http.Redirect(w, r, "/ui/", http.StatusFound)
