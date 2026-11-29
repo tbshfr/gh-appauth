@@ -8,6 +8,8 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("fetch", (event) => {
+  // Don't skip any navigation, the OIDC callback included: with preload on, the
+  // browser has already sent the request and would send it again.
   if (event.request.mode !== "navigate") return;
   event.respondWith((async () => {
     try {
