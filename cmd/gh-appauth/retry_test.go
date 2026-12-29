@@ -26,8 +26,16 @@ var killSelf func(pipe bool)
 func fakeGH() int {
 	tok := os.Getenv("GH_TOKEN")
 	args := os.Args[1:]
-	if len(args) > 1 && args[0] == "auth" && args[1] == "token" && os.Getenv("FAKEGH_LOGIN") == "" {
-		return 1
+	// FAKEGH_LOGIN is the only host gh is logged in to, so also its default.
+	if a := strings.Join(args, " "); strings.HasPrefix(a, "auth ") {
+		login := os.Getenv("FAKEGH_LOGIN")
+		if a == "auth status" && login == "" {
+			fmt.Fprintln(os.Stderr, "You are not logged into any GitHub hosts. To log in, run: gh auth login")
+			return 1
+		}
+		if strings.HasPrefix(a, "auth token") && (login == "" || len(args) == 4 && args[3] != login) {
+			return 1
+		}
 	}
 	in := ""
 	for _, a := range args {

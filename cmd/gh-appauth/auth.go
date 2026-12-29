@@ -4,14 +4,13 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
-	"sync"
+	"time"
 
 	"github.com/tbshfr/gh-appauth/internal/repo"
 )
@@ -25,6 +24,12 @@ import (
 
 // T3 Code (0.1.17) reads at most 8000 bytes of `gh auth status --json hosts`.
 const maxAuthStatusJSON = 7500
+
+// Each owner's listing counts toward the broker's limit on token requests.
+const maxAuthListOwners = 10
+
+// T3 Code gives `gh auth status` 5 seconds. A variable so tests can shorten it.
+var authListTimeout = 3 * time.Second
 
 type authAccount struct {
 	State       string `json:"state"`
@@ -47,50 +52,106 @@ func shimAuth(real string, env, args []string, stdout, stderr io.Writer) (handle
 	if err != nil {
 		return false, nil
 	}
-	fs := flag.NewFlagSet("", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	var host, user, fields string
-	var active bool
-	fs.StringVar(&host, "hostname", "", "")
-	fs.StringVar(&host, "h", "", "")
-	if args[1] == "token" {
-		fs.StringVar(&user, "user", "", "")
-		fs.StringVar(&user, "u", "", "")
-	} else {
-		fs.StringVar(&fields, "json", "", "")
-		fs.BoolVar(&active, "active", false, "")
-		fs.BoolVar(&active, "a", false, "")
-	}
-	if fs.Parse(args[2:]) != nil || fs.NArg() > 0 || fields != "" && fields != "hosts" {
+	o, ok := parseAuthFlags(args[1], args[2:])
+	if !ok {
 		return false, nil
 	}
+	host := o.host
 	if args[1] == "token" {
 		host = cmp.Or(host, os.Getenv("GH_HOST"))
 	}
 	if host != "" && !strings.EqualFold(host, cfg.GitHubHost()) {
 		return false, nil
 	}
-	if strings.Contains(user, "/") {
-		return true, authToken(cfg, user, stdout)
+	if strings.Contains(o.user, "/") {
+		return true, authToken(cfg, o.user, stdout)
 	}
-	if hasLogin(real, env, cfg.GitHubHost()) {
+	if hasLogin(real, env, args[1], o.host) {
 		return false, nil
 	}
-	if args[1] == "token" {
-		if user != "" {
-			if err := checkClient(cfg, user); err != nil {
-				return true, err
-			}
-		}
-		return true, authToken(cfg, "", stdout)
+	if args[1] == "status" {
+		return true, authStatus(cfg, o.json, o.active, stdout, stderr)
 	}
-	return true, authStatus(cfg, fields != "", active, stdout, stderr)
+	if o.user != "" {
+		if err := checkClient(cfg, o.user); err != nil {
+			return true, err
+		}
+	}
+	return true, authToken(cfg, "", stdout)
 }
 
-func hasLogin(real string, env []string, host string) bool {
-	c := exec.Command(real, "auth", "token", "--hostname", host)
+type authFlags struct {
+	host, user   string
+	json, active bool
+}
+
+// parseAuthFlags reads flags in every form gh accepts (-h X, -hX, -h=X, -ah X,
+// --hostname X, --hostname=X). ok is false for anything the shim doesn't handle.
+func parseAuthFlags(cmd string, args []string) (o authFlags, ok bool) {
+	names := map[string]string{"h": "hostname", "u": "user"}
+	if cmd == "status" {
+		names = map[string]string{"h": "hostname", "a": "active"}
+	}
+	for len(args) > 0 {
+		a := args[0]
+		args = args[1:]
+		var name, value string
+		var hasValue bool
+		if long, isLong := strings.CutPrefix(a, "--"); isLong {
+			name, value, hasValue = strings.Cut(long, "=")
+		} else {
+			if cmd == "status" && len(a) > 2 && strings.HasPrefix(a, "-a") {
+				o.active = true
+				a = "-" + a[2:]
+			}
+			if len(a) < 2 || a[0] != '-' {
+				return o, false
+			}
+			name = names[a[1:2]]
+			value, hasValue = strings.TrimPrefix(a[2:], "="), len(a) > 2
+		}
+		if name == "active" && cmd == "status" && !hasValue {
+			o.active = true
+			continue
+		}
+		if !hasValue {
+			if len(args) == 0 {
+				return o, false
+			}
+			value, args = args[0], args[1:]
+		}
+		switch {
+		case value == "":
+			return o, false
+		case name == "hostname":
+			o.host = value
+		case name == "user" && cmd == "token":
+			o.user = value
+		case name == "json" && cmd == "status" && value == "hosts":
+			o.json = true
+		default:
+			return o, false
+		}
+	}
+	return o, true
+}
+
+// hasLogin reports whether the real gh has a login to answer with. Without a
+// host, gh picks its default one for `token` and shows all of them for `status`.
+func hasLogin(real string, env []string, cmd, host string) bool {
+	args := []string{"auth", "token"}
+	if host != "" {
+		args = append(args, "--hostname", host)
+	} else if cmd == "status" {
+		args[1] = "status"
+	}
+	c := exec.Command(real, args...)
 	c.Env = env
-	return c.Run() == nil
+	out, err := c.CombinedOutput()
+	if args[1] == "status" {
+		return !strings.Contains(string(out), "not logged into any GitHub hosts")
+	}
+	return err == nil
 }
 
 // checkClient makes `--user` fail for any name `gh auth status` doesn't show.
@@ -120,23 +181,24 @@ func authToken(cfg *Config, account string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	t, _, err := getToken(cfg, r, nil)
-	if err != nil {
-		return err
-	}
 	// The caller uses the token itself, so the shim won't see GitHub reject it.
-	if githubRejects(cfg, t.Token) {
-		dropTokens(cfg, t.Token)
-		if t, _, err = getToken(cfg, r, nil); err != nil {
+	for range 2 {
+		t, _, err := getToken(cfg, r, nil)
+		if err != nil {
 			return err
 		}
+		if !githubRejects(cfg, t.Token) {
+			fmt.Fprintln(stdout, t.Token)
+			return nil
+		}
+		dropTokens(cfg, t.Token)
 	}
-	fmt.Fprintln(stdout, t.Token)
-	return nil
+	return fmt.Errorf("GitHub rejects the broker's token for %s; try again later", r)
 }
 
 func authStatus(cfg *Config, asJSON, activeOnly bool, stdout, stderr io.Writer) error {
 	host := cfg.GitHubHost()
+	deadline := time.After(authListTimeout)
 	bc, err := newBrokerClient(cfg)
 	if err != nil {
 		return err
@@ -162,7 +224,7 @@ func authStatus(cfg *Config, asJSON, activeOnly bool, stdout, stderr io.Writer) 
 			patterns = append(patterns, g.Repos...)
 		}
 		size := 200
-		for _, r := range grantedRepos(bc, patterns) {
+		for _, r := range grantedRepos(bc, patterns, deadline) {
 			a := authAccount{State: "success", Host: host, Login: r}
 			b, _ := json.Marshal(a)
 			if size += len(b) + 1; size > maxAuthStatusJSON {
@@ -176,30 +238,40 @@ func authStatus(cfg *Config, asJSON, activeOnly bool, stdout, stderr io.Writer) 
 }
 
 // grantedRepos lists the repos matching the grant patterns, without archived
-// ones. An owner that can't be listed is left out: its tokens still work.
-func grantedRepos(bc *brokerClient, patterns []string) []string {
+// ones. Owners that can't be listed by the deadline are left out: their tokens
+// still work.
+func grantedRepos(bc *brokerClient, patterns []string, deadline <-chan time.Time) []string {
 	var owners []string
 	for _, p := range patterns {
 		o, _, _ := strings.Cut(strings.ToLower(p), "/")
-		if repo.ValidOwner(o) && !slices.Contains(owners, o) {
+		if repo.ValidOwner(o) && !slices.Contains(owners, o) && len(owners) < maxAuthListOwners {
 			owners = append(owners, o)
 		}
 	}
-	lists := make([][]string, len(owners))
-	var wg sync.WaitGroup
-	for i, o := range owners {
-		wg.Go(func() {
-			l, err := bc.repos(o)
-			if err != nil {
-				return
-			}
-			for _, r := range l.Repos {
-				if !r.Archived {
-					lists[i] = append(lists[i], r.FullName)
+	lists := make(chan []string, len(owners))
+	for _, o := range owners {
+		go func() {
+			var names []string
+			if l, err := bc.repos(o); err == nil {
+				for _, r := range l.Repos {
+					if !r.Archived {
+						names = append(names, r.FullName)
+					}
 				}
 			}
-		})
+			lists <- names
+		}()
 	}
-	wg.Wait()
-	return slices.Concat(lists...)
+	var out []string
+wait:
+	for range owners {
+		select {
+		case l := <-lists:
+			out = append(out, l...)
+		case <-deadline:
+			break wait
+		}
+	}
+	slices.Sort(out)
+	return out
 }

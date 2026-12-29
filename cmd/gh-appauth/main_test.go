@@ -43,6 +43,8 @@ type fakeBroker struct {
 	tokenStatus int    // if set, /v1/token answers with this status
 	token       string // if set, /v1/token hands out this token
 	n           int
+	slowRepos   time.Duration
+	repoCalls   int
 }
 
 const testSecret = "gaa_test-secret"
@@ -56,6 +58,11 @@ func newFakeBroker(t *testing.T, useTLS bool) *fakeBroker {
 			w.WriteHeader(401)
 			json.NewEncoder(w).Encode(api.Error{Error: "unknown client secret"})
 			return
+		}
+		if fb.slowRepos > 0 && r.URL.Path == "/v1/repos" {
+			fb.mu.Unlock()
+			time.Sleep(fb.slowRepos)
+			fb.mu.Lock()
 		}
 		if fb.fail500 {
 			w.WriteHeader(500)
@@ -89,6 +96,7 @@ func newFakeBroker(t *testing.T, useTLS bool) *fakeBroker {
 				Permissions: map[string]string{"contents": "write"}, BotName: "a[bot]", BotEmail: "1+a[bot]@users.noreply.github.com",
 			})
 		case "/v1/repos":
+			fb.repoCalls++
 			if r.URL.Query().Get("owner") != "acme" {
 				w.WriteHeader(403)
 				json.NewEncoder(w).Encode(api.Error{Error: "no grant"})
