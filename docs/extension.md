@@ -58,6 +58,18 @@ If none of these match, gh runs without a token.
 
 In a clone of a fork, `gh pr …` therefore works on the parent in `upstream`, while `git push` goes to the fork in `origin`. The client needs grants for both. Run `gh repo set-default` if you want gh to work on the fork instead.
 
+## Tools that check `gh auth status`
+
+Many tools, such as Orca and T3 Code, run `gh auth status` first and refuse to use `gh` when it says "not logged in". The shim answers that command and `gh auth token` itself:
+
+- `gh auth status` succeeds when the broker is reachable and accepts the client, and shows the client as the account. Otherwise it fails with the reason. `--hostname`, `--active` and `--json hosts` work.
+- `gh auth token` prints a token for the repo that [the shim would pick](#which-repo-the-shim-picks) in the current folder. Outside a repo it fails, because a token covers a single repo.
+- `gh auth token --user OWNER/REPO` prints a token for that repo from any folder. `gh auth status --json hosts` lists the repos the client can use as accounts with these names, so a tool that lets you pick an account per repo can use them. The list leaves out archived repos and stops at about 7,500 bytes, but `--user` also works for repos that aren't listed.
+
+The tool has to find the shim before the real `gh`, so put the shim's folder first in the `PATH` the tool runs with. The real `gh` still answers for other hosts, for other flags such as `--jq`, and when there is a `gh auth login` session.
+
+A tool that runs `gh` in the repo's folder, like Orca, needs nothing else. A tool that takes one token from `gh auth token` and calls GitHub itself needs to be told which account to use for each repo. In T3 Code, open Settings → Source control & issues and add an override for each repository with the account of the same name. Without one, T3 Code shows GitHub as signed in but can't read that repo's pull requests.
+
 ## Local token cache
 
 Tokens are cached under `$XDG_RUNTIME_DIR/gh-appauth`, or `~/.cache/gh-appauth` if that isn't set. The directory is 0700 and the files are 0600, one per client secret, repo and permission set.
@@ -78,7 +90,7 @@ To check a token, the shim calls `https://api.github.com`, `https://api.HOST` fo
 
 ### Without the local cache
 
-With `setup --no-cache` or `GH_APPAUTH_NO_CACHE=1`, the extension keeps no tokens on disk and asks the broker on every command, for git as well as gh. The broker still reuses a token while it has more than 10 minutes left, so most commands get the same token as the command before them. What changes is what the broker sees: every command that needs a token appears in its request history, and each time the broker hands out a token it already issued, that token's reuse count on the dashboard goes up. gh commands that run without a repo, and ones like `gh auth`, don't contact the broker.
+With `setup --no-cache` or `GH_APPAUTH_NO_CACHE=1`, the extension keeps no tokens on disk and asks the broker on every command, for git as well as gh. The broker still reuses a token while it has more than 10 minutes left, so most commands get the same token as the command before them. What changes is what the broker sees: every command that needs a token appears in its request history, and each time the broker hands out a token it already issued, that token's reuse count on the dashboard goes up. gh commands that run without a repo, and ones like `gh config` don't contact the broker.
 
 Nothing falls back in this mode. If the broker is unreachable or rate limiting, the command fails. Every command also counts toward the broker's per-client limit on token requests (60 a minute unless the broker runs with `-tokens-per-minute`), and a busy agent that runs gh or git in a loop can reach it. A `git clone` uses two requests: one for the credential helper and one for the hook that sets the commit identity. Tokens cached before you turned the cache off stay on disk unused until they expire; `gh appauth cache clear` removes them. `setup` rewrites the whole config, so run it with `--no-cache` again when you rotate the secret, or the cache comes back on. It says so when that happens.
 
@@ -88,7 +100,7 @@ Nothing falls back in this mode. If the broker is unreachable or rate limiting, 
 - A token covers one repo, so commands that touch two repos can fail: `gh pr create` from a branch in a fork, `gh issue transfer`, or `gh pr checkout` of a PR whose branch is in a private fork.
 - `gh repo create` and commands that work at user or org level (`gh gist`, `gh project`, `gh org`, `--org` secrets and variables) can't get a token for a single repo. `gh repo fork` gets the source repo's token, and creating the fork usually fails with it. The token only covers the source repo, and without `--org` gh forks into the logged-in user's account, which an App token doesn't have. With `--clone`, gh clones the new fork using the same token, which fails if the fork is private. Run inside a repo, `gh repo list OWNER` and `gh search` get that repo's token, so they only see what that token can reach. `gh appauth repos OWNER` lists every repo the client can get a token for.
 - The shim doesn't read the repo from `gh api repos/OWNER/REPO/…` paths, or from `gh repo edit|archive|unarchive|delete|sync OWNER/REPO`. Neither accepts `-R`, so set `GH_REPO=OWNER/REPO` for the command. `gh api` paths that use `{owner}/{repo}` work.
-- `gh auth status` (which T3 Code shows) may report "not logged in" even though `gh pr …` and `git push` work. It inspects stored logins, not `GH_TOKEN` for a repo. Scripts that check it before doing anything need to accept `gh appauth status` or `gh appauth repos OWNER` succeeding instead.
+- Commands and tools that ask who the user is (`gh api user`) fail with `Resource not accessible by integration`, because an App token has no user.
 - Without a `gh auth login` session, `gh extension upgrade appauth` refuses to run and asks you to log in. Use `gh extension install --force tbshfr/gh-appauth` instead, which upgrades the installed extension. See [Setup](setup.md#4-agent-machine).
 - SSH remotes never call the credential helper. `git-setup` warns about them.
 - On Windows the `gh` shim isn't available because it is a shell script. Use `gh appauth exec -- gh …` instead. The config file's permissions aren't checked there.

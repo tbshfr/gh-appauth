@@ -27,6 +27,7 @@ cmd/gh-appauth/      gh extension
   broker.go          broker client, token cache
   git.go             credential helper, git-setup, identity, hooks
   shim.go            gh shim, shim install, exec
+  auth.go            gh shim: gh auth status, gh auth token
   retry*.go          gh shim: retry with a new token, signals
   sysproc_*.go       gh shim: gh dies with the shim (Linux)
 cmd/gh-appauth-broker/

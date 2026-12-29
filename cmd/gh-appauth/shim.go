@@ -303,6 +303,9 @@ func cmdGHShim(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		}
 	}
 	env := filteredEnv("GH_TOKEN", "GITHUB_TOKEN")
+	if handled, err := shimAuth(real, env, args, stdout, stderr); handled {
+		return err
+	}
 	if !needsToken(args) {
 		return execChild(real, args, env, stdin, stdout, stderr)
 	}

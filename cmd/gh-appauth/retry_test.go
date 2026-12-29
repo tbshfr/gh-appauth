@@ -26,6 +26,9 @@ var killSelf func(pipe bool)
 func fakeGH() int {
 	tok := os.Getenv("GH_TOKEN")
 	args := os.Args[1:]
+	if len(args) > 1 && args[0] == "auth" && args[1] == "token" && os.Getenv("FAKEGH_LOGIN") == "" {
+		return 1
+	}
 	in := ""
 	for _, a := range args {
 		switch a {

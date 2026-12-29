@@ -104,7 +104,7 @@ Run these as the OS user the agent runs as. That user needs the [GitHub CLI](htt
    source ~/.bashrc                                                    # zsh: source ~/.zshrc
    ```
 
-   `type -a gh` should list the shim's folder first. If a service starts the agent, add the folder to the front of `PATH` in that service's environment instead.
+   `type -a gh` should list the shim's folder first. If a service starts the agent, add the folder to the front of `PATH` in that service's environment instead. With the shim, `gh auth status` also reports a login, which [some tools check](extension.md#tools-that-check-gh-auth-status).
 
 5. Check the result with `gh appauth status`.
 
