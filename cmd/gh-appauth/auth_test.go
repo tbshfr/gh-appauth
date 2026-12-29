@@ -184,6 +184,38 @@ func TestAuthTokenRejectedThenUnknown(t *testing.T) {
 	if out, _, err := shim(nil, "auth", "token"); err == nil || out != "" {
 		t.Errorf("printed a rejected token: %q %v", out, err)
 	}
+	// Nor may the next command find it in the cache.
+	fb.mu.Lock()
+	fb.token = "ghs_new"
+	fb.mu.Unlock()
+	if out, _, err := shim(nil, "auth", "token"); err != nil || out != "ghs_new\n" {
+		t.Errorf("next command: %q %v", out, err)
+	}
+}
+
+func TestAuthStatusIncompleteAnswer(t *testing.T) {
+	old := authStatusTimeout
+	authStatusTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { authStatusTimeout = old })
+	shimEnv(t)
+	for name, stall := range map[string]bool{"empty": false, "stalled": true} {
+		broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(200)
+			if stall {
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}
+		}))
+		t.Setenv("GH_APPAUTH_BROKER", broker.URL)
+		t.Setenv("GH_APPAUTH_FINGERPRINT", "")
+		if out, _, err := shim(nil, "auth", "status", "--json", "hosts"); err != nil || !strings.Contains(out, `"state":"error"`) {
+			t.Errorf("%s: %q %v", name, out, err)
+		}
+		if out, errOut, err := shim(nil, "auth", "status"); err != exitCode(1) {
+			t.Errorf("%s: %q %q %v", name, out, errOut, err)
+		}
+		broker.Close()
+	}
 }
 
 func TestAuthStatusSlowBroker(t *testing.T) {

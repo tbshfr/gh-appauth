@@ -142,7 +142,7 @@ func (bc *brokerClient) do(method, path string, body, out any) (*http.Response, 
 			}
 			continue
 		}
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		if resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("broker %s error %d: %s", bc.cfg.Broker, resp.StatusCode, errMsg(b))
@@ -151,7 +151,11 @@ func (bc *brokerClient) do(method, path string, body, out any) (*http.Response, 
 		if resp.StatusCode >= 400 {
 			return resp, &brokerError{Status: resp.StatusCode, Msg: errMsg(b)}
 		}
-		if out != nil && len(b) > 0 {
+		if readErr != nil {
+			lastErr = fmt.Errorf("broker %s: reading the response: %v", bc.cfg.Broker, readErr)
+			continue
+		}
+		if out != nil {
 			if err := json.Unmarshal(b, out); err != nil {
 				return resp, fmt.Errorf("broker returned invalid JSON: %v", err)
 			}

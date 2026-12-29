@@ -207,10 +207,7 @@ func authToken(cfg *Config, account string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if t.Token == rejected {
-			break
-		}
-		if !githubRejects(cfg, t.Token) {
+		if t.Token != rejected && !githubRejects(cfg, t.Token) {
 			fmt.Fprintln(stdout, t.Token)
 			return nil
 		}
