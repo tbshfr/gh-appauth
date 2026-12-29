@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -25,6 +26,20 @@ func init() {
 func shimProcess(args ...string) *exec.Cmd {
 	self, _ := os.Executable()
 	return exec.Command(self, append([]string{"gh-shim"}, args...)...)
+}
+
+func TestAuthPassthrough(t *testing.T) {
+	shimEnv(t)
+	t.Setenv("GH_APPAUTH_TEST_RUN", "1")
+	ghLogins(t, "github.com:\n    user: someone\n")
+	out, err := shimProcess("auth", "status").Output()
+	if err != nil || !strings.HasPrefix(string(out), "TOKEN= ") {
+		t.Errorf("%q %v", out, err)
+	}
+	var ee *exec.ExitError
+	if err := shimProcess("auth", "status", "--checks-pending").Run(); !errors.As(err, &ee) || ee.ExitCode() != 8 {
+		t.Errorf("exit code: %v", err)
+	}
 }
 
 // So a shell loop around the shim stops, as it would for gh.

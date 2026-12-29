@@ -1,9 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -42,8 +49,10 @@ func TestAuthStatusJSON(t *testing.T) {
 	if len(got) != 2 || got[0].Login != "tester" || !got[0].Active || got[1].Login != "acme/api" || got[1].Active || got[1].State != "success" {
 		t.Errorf("accounts: %+v", got)
 	}
-	if got := accounts("--active"); len(got) != 1 || got[0].Login != "tester" {
-		t.Errorf("--active: %+v", got)
+	for flag, want := range map[string]int{"--active": 1, "-a": 1, "--active=true": 1, "-a=false": 2} {
+		if got := accounts(flag); len(got) != want || got[0].Login != "tester" {
+			t.Errorf("%s: %+v", flag, got)
+		}
 	}
 	t.Setenv("GH_APPAUTH_SECRET", "gaa_wrong")
 	if got := accounts(); len(got) != 1 || got[0].State != "error" || got[0].Error != "unknown client secret" {
@@ -81,44 +90,72 @@ func TestAuthToken(t *testing.T) {
 	}
 }
 
-// Fake gh prints TOKEN= when it runs.
-func TestAuthLeftToGH(t *testing.T) {
-	shimEnv(t)
-	for _, args := range []string{
-		"auth status --hostname ghe.example.com", "auth status --json hosts --jq .hosts", "auth status --help",
-		"auth status --json=", "auth status extra", "auth login", "auth setup-git",
-	} {
-		if out, _, err := shim(nil, strings.Fields(args)...); err != nil || !strings.HasPrefix(out, "TOKEN= ") {
-			t.Errorf("%s: %q %v", args, out, err)
-		}
-	}
-	t.Setenv("FAKEGH_LOGIN", "github.com")
-	for _, args := range []string{"auth status", "auth token"} {
-		if out, _, err := shim(nil, strings.Fields(args)...); err != nil || !strings.HasPrefix(out, "TOKEN= ") {
-			t.Errorf("logged in, %s: %q %v", args, out, err)
-		}
-	}
-	if out, _, err := shim(nil, "auth", "token", "--user", "acme/api"); err != nil || !strings.HasPrefix(out, "ghs_") {
-		t.Errorf("logged in, repo account: %q %v", out, err)
+func ghLogins(t *testing.T, hostsYML string) {
+	t.Helper()
+	d := t.TempDir()
+	t.Setenv("GH_CONFIG_DIR", d)
+	if err := os.WriteFile(filepath.Join(d, "hosts.yml"), []byte(hostsYML), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestAuthOtherHostLogin(t *testing.T) {
-	fb, _ := shimEnv(t)
-	t.Setenv("FAKEGH_LOGIN", "ghe.example.com")
-	for _, args := range []string{"auth token", "auth status", "auth status --json hosts"} {
-		if out, _, err := shim(nil, strings.Fields(args)...); err != nil || !strings.HasPrefix(out, "TOKEN= ") {
-			t.Errorf("%s: %q %v", args, out, err)
+// Not through cmdGHShim: it would replace the test process with gh.
+func wantHandled(t *testing.T, want bool, cmds ...string) {
+	t.Helper()
+	for _, c := range cmds {
+		var out bytes.Buffer
+		if got, err := shimAuth(strings.Fields(c), &out, io.Discard); got != want || err != nil || !got && out.Len() > 0 {
+			t.Errorf("%s: handled %v, %q, %v", c, got, out.String(), err)
 		}
 	}
+}
+
+func TestAuthLeftToGH(t *testing.T) {
+	fb, _ := shimEnv(t)
+	wantHandled(t, false,
+		"auth status --hostname ghe.example", "auth status --json hosts --jq .hosts", "auth status --help",
+		"auth status --json=", "auth status --active=maybe", "auth status extra", "auth status -h",
+		"auth token --help", "auth token --active", "auth login", "auth setup-git", "auth", "pr list")
+	t.Setenv("GH_HOST", "ghe.example")
+	wantHandled(t, false, "auth status", "auth token", "auth token --user acme/api")
+	wantHandled(t, true, "auth status --hostname github.com")
+	t.Setenv("GH_HOST", "")
+	t.Setenv("GH_APPAUTH_BROKER", "")
+	wantHandled(t, false, "auth status", "auth token")
+	if fb.calls() != 0 {
+		t.Errorf("asked for %d tokens", fb.calls())
+	}
+}
+
+const gheLogins = `ghe.example:
+    users:
+        someone:
+            oauth_token: x
+    git_protocol: https
+    user: someone
+"ghe2.example:8443":
+    users:
+        someone:
+    user: someone
+`
+
+func TestAuthExistingLogin(t *testing.T) {
+	fb, _ := shimEnv(t)
+	ghLogins(t, gheLogins)
+	wantHandled(t, false, "auth status", "auth token", "auth status --json hosts", "auth token --user someone")
 	if fb.calls() != 0 {
 		t.Error("asked for a github.com token for another host")
 	}
-	if out, _, err := shim(nil, "auth", "token", "--hostname", "github.com"); err != nil || !strings.HasPrefix(out, "ghs_") {
-		t.Errorf("--hostname github.com: %q %v", out, err)
-	}
-	if out, _, err := shim(nil, "auth", "status", "--hostname", "github.com"); err != nil || !strings.Contains(out, "account tester") {
-		t.Errorf("status --hostname github.com: %q %v", out, err)
+	wantHandled(t, true, "auth status --hostname github.com", "auth token --hostname github.com", "auth token --user acme/api")
+
+	ghLogins(t, "github.com:\n    user: someone\n    git_protocol: https\n")
+	wantHandled(t, false, "auth status", "auth token", "auth status --hostname github.com", "auth token -h github.com")
+	wantHandled(t, true, "auth token --user acme/api")
+
+	// Not logins: what a logout and `gh config set --host` leave behind.
+	for _, y := range []string{"", "{}\n", "github.com:\n    git_protocol: ssh\n"} {
+		ghLogins(t, y)
+		wantHandled(t, true, "auth status", "auth token")
 	}
 }
 
@@ -130,19 +167,40 @@ func TestAuthTokenStillRejected(t *testing.T) {
 	}
 }
 
-func TestAuthStatusSlowListing(t *testing.T) {
+// GitHub refuses the token, then can't say when the broker hands it out again.
+func TestAuthTokenRejectedThenUnknown(t *testing.T) {
 	fb, _ := shimEnv(t)
-	fb.slowRepos = 2 * time.Second
-	old := authListTimeout
-	authListTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { authListTimeout = old })
-	start := time.Now()
-	out, errOut, err := shim(nil, "auth", "status", "--json", "hosts")
-	if err != nil || !strings.Contains(out, `"login":"tester"`) || strings.Contains(out, "acme/api") {
-		t.Errorf("%q %q %v", out, errOut, err)
+	fb.token = "ghs_dead"
+	var n atomic.Int32
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n.Add(1) == 1 {
+			w.WriteHeader(401)
+			return
+		}
+		w.WriteHeader(502)
+	}))
+	t.Cleanup(gh.Close)
+	t.Setenv("GH_APPAUTH_GITHUB_API", gh.URL)
+	if out, _, err := shim(nil, "auth", "token"); err == nil || out != "" {
+		t.Errorf("printed a rejected token: %q %v", out, err)
 	}
-	if d := time.Since(start); d > time.Second {
-		t.Errorf("took %v", d)
+}
+
+func TestAuthStatusSlowBroker(t *testing.T) {
+	old := authStatusTimeout
+	authStatusTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { authStatusTimeout = old })
+	for path, want := range map[string]string{"/v1/repos": `"state":"success"`, "/v1/whoami": `"state":"error"`} {
+		fb, _ := shimEnv(t)
+		fb.slowPath = path
+		start := time.Now()
+		out, errOut, err := shim(nil, "auth", "status", "--json", "hosts")
+		if err != nil || !strings.Contains(out, want) || strings.Contains(out, "acme/api") {
+			t.Errorf("%s: %q %q %v", path, out, errOut, err)
+		}
+		if d := time.Since(start); d > 800*time.Millisecond {
+			t.Errorf("%s: took %v", path, d)
+		}
 	}
 }
 
@@ -160,7 +218,7 @@ func TestGrantedReposLimitsOwners(t *testing.T) {
 	for i := range 60 {
 		patterns = append(patterns, "org"+strings.Repeat("x", i)+"/*")
 	}
-	got := grantedRepos(bc, patterns, time.After(5*time.Second))
+	got := grantedRepos(bc, patterns)
 	if !slices.Equal(got, []string{"acme/api"}) {
 		t.Errorf("repos: %v", got)
 	}

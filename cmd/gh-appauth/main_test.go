@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +24,11 @@ import (
 func TestMain(m *testing.M) {
 	// The shim passes its environment on, so gh-shim must not turn into gh.
 	if os.Getenv("GH_APPAUTH_TEST_FAKEGH") != "" && (len(os.Args) < 2 || os.Args[1] != "gh-shim") {
+		// Exiting 0 here would report the remaining tests as passed.
+		if os.Getenv("GH_APPAUTH_TEST_PID") == strconv.Itoa(os.Getpid()) {
+			fmt.Fprintln(os.Stderr, "the shim replaced the test process with gh; run it with shimProcess")
+			os.Exit(1)
+		}
 		os.Exit(fakeGH())
 	}
 	if os.Getenv("GH_APPAUTH_TEST_RUN") != "" {
@@ -31,6 +37,7 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
+	os.Setenv("GH_APPAUTH_TEST_PID", strconv.Itoa(os.Getpid()))
 	os.Exit(m.Run())
 }
 
@@ -43,7 +50,7 @@ type fakeBroker struct {
 	tokenStatus int    // if set, /v1/token answers with this status
 	token       string // if set, /v1/token hands out this token
 	n           int
-	slowRepos   time.Duration
+	slowPath    string // delayed by a second
 	repoCalls   int
 }
 
@@ -59,9 +66,9 @@ func newFakeBroker(t *testing.T, useTLS bool) *fakeBroker {
 			json.NewEncoder(w).Encode(api.Error{Error: "unknown client secret"})
 			return
 		}
-		if fb.slowRepos > 0 && r.URL.Path == "/v1/repos" {
+		if r.URL.Path == fb.slowPath {
 			fb.mu.Unlock()
-			time.Sleep(fb.slowRepos)
+			time.Sleep(time.Second)
 			fb.mu.Lock()
 		}
 		if fb.fail500 {
@@ -143,7 +150,7 @@ func isolate(t *testing.T) (cfgDir, cacheDirPath string) {
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(d, "cache"))
 	t.Setenv("XDG_RUNTIME_DIR", "")
 	t.Setenv("HOME", d)
-	for _, k := range []string{"GH_APPAUTH_BROKER", "GH_APPAUTH_SECRET", "GH_APPAUTH_CA_FILE", "GH_APPAUTH_FINGERPRINT", "GH_APPAUTH_INSECURE_HTTP", "GH_APPAUTH_REPO", "GH_APPAUTH_NO_CACHE"} {
+	for _, k := range []string{"GH_APPAUTH_BROKER", "GH_APPAUTH_SECRET", "GH_APPAUTH_CA_FILE", "GH_APPAUTH_FINGERPRINT", "GH_APPAUTH_INSECURE_HTTP", "GH_APPAUTH_REPO", "GH_APPAUTH_NO_CACHE", "GH_CONFIG_DIR", "GH_HOST"} {
 		t.Setenv(k, "")
 	}
 	return filepath.Join(d, "config", "gh-appauth"), filepath.Join(d, "cache", "gh-appauth")
