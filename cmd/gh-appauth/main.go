@@ -35,7 +35,7 @@ Usage:
                    [--host H] [--no-cache]
                                     save broker settings (secret read from stdin)
   gh appauth status                 show broker, client, grants and current repo
-  gh appauth token [OWNER/REPO] [--perm k=v]... [--json]
+  gh appauth token [OWNER/REPO|OWNER/*] [--perm k=v]... [--json]
                                     print a token (default repo: origin of cwd)
   gh appauth repos OWNER [--no-archived] [--json]
                                     list OWNER's repos this client can get tokens for
@@ -185,7 +185,7 @@ func cmdSetup(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	p, _ := configPath()
 	fmt.Fprintf(stdout, "Authenticated as client %q (from %s). Saved %s\n", who.Client, who.IP, p)
 	for _, g := range who.Grants {
-		fmt.Fprintf(stdout, "  %s → %s %s\n", g.App, strings.Join(g.Repos, ", "), permOrAll(g.Permissions))
+		fmt.Fprintf(stdout, "  %s → %s %s\n", g.App, strings.Join(g.Repos, ", "), grantSummary(g))
 	}
 	// Setup rewrites every setting, and losing this one would quietly end the broker's per-command audit trail.
 	if old.NoCache && !cfg.NoCache {
@@ -200,6 +200,25 @@ func permOrAll(p map[string]string) string {
 		return "(all installation permissions)"
 	}
 	return "(" + permString(p) + ")"
+}
+
+func grantSummary(g api.Grant) string {
+	s := permOrAll(g.Permissions)
+	if g.OwnerTokens {
+		s += " [owner tokens]"
+	}
+	return s
+}
+
+func parseTokenTarget(s, host string) (string, error) {
+	t := strings.TrimSpace(s)
+	if len(t) > len(host)+1 && strings.EqualFold(t[:len(host)], host) && t[len(host)] == '/' {
+		t = t[len(host)+1:]
+	}
+	if owner, ok := repo.OwnerScope(t); ok {
+		return owner + "/*", nil
+	}
+	return repo.ParseHost(s, host)
 }
 
 func readSecret(stdin io.Reader, stderr io.Writer) (string, error) {
@@ -297,7 +316,7 @@ func cmdStatus(stdout io.Writer) error {
 		fmt.Fprintf(stdout, "Client:  %s (seen from %s)\n", who.Client, who.IP)
 		fmt.Fprintln(stdout, "Grants:")
 		for _, g := range who.Grants {
-			fmt.Fprintf(stdout, "  %s → %s %s\n", g.App, strings.Join(g.Repos, ", "), permOrAll(g.Permissions))
+			fmt.Fprintf(stdout, "  %s → %s %s\n", g.App, strings.Join(g.Repos, ", "), grantSummary(g))
 		}
 		if len(who.Grants) == 0 {
 			fmt.Fprintln(stdout, "  (none)")
@@ -363,11 +382,11 @@ func cmdToken(args []string, stdout io.Writer) error {
 			return err
 		}
 	case 1:
-		if r, err = repo.ParseHost(positional[0], cfg.GitHubHost()); err != nil {
+		if r, err = parseTokenTarget(positional[0], cfg.GitHubHost()); err != nil {
 			return err
 		}
 	default:
-		return errors.New("usage: gh appauth token [OWNER/REPO] [--perm k=v]... [--json]")
+		return errors.New("usage: gh appauth token [OWNER/REPO|OWNER/*] [--perm k=v]... [--json]")
 	}
 	t, _, err := getToken(cfg, r, perms)
 	if err != nil {

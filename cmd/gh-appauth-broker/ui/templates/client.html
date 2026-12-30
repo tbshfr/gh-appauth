@@ -53,7 +53,7 @@
         <button class="small icon-only" name="dir" value="up" formaction="/ui/clients/{{$c.Name}}/grants/{{$g.ID}}/move" title="Move up" aria-label="Move up">↑</button>
         <button class="small icon-only" name="dir" value="down" formaction="/ui/clients/{{$c.Name}}/grants/{{$g.ID}}/move" title="Move down" aria-label="Move down">↓</button>
       </div>
-      {{template "grantfields" (dict "Repos" (lines $g.Repos) "Perms" $g.Permissions)}}
+      {{template "grantfields" (dict "Repos" (lines $g.Repos) "Perms" $g.Permissions "OwnerTokens" $g.OwnerTokens)}}
       <div class="grant-foot">
         <button class="small danger" formaction="/ui/clients/{{$c.Name}}/grants/{{$g.ID}}/delete" data-confirm="Remove this grant?">Remove</button>
         <button class="small primary">Save grant</button>
@@ -74,7 +74,7 @@
           <label class="field"><span class="label">App</span>
             <select name="app">{{range .Data.Apps}}<option>{{.}}</option>{{end}}</select></label>
         </div>
-        {{template "grantfields" (dict "Repos" "" "Perms" (noperms))}}
+        {{template "grantfields" (dict "Repos" "" "Perms" (noperms) "OwnerTokens" false)}}
         <div class="grant-foot"><button class="primary small">Add grant</button></div>
       </form>
     </details>
@@ -168,8 +168,11 @@
 
 {{define "grantfields"}}
 <div class="grant-body">
-  <label class="field"><span class="label">Repos <span class="hint">one pattern per line</span></span>
-    <textarea name="repos" rows="3" class="mono" placeholder="acme/api-*&#10;acme/web" required>{{.Repos}}</textarea></label>
+  <div class="grant-repos">
+    <label class="field"><span class="label">Repos <span class="hint">one pattern per line</span></span>
+      <textarea name="repos" rows="3" class="mono" placeholder="acme/api-*&#10;acme/web" required>{{.Repos}}</textarea></label>
+    <label class="check"><input type="checkbox" name="owner_tokens" {{if .OwnerTokens}}checked{{end}}> <span>Allow owner tokens <span class="hint">Issues <code>OWNER/*</code> tokens covering only this grant's repos.</span></span></label>
+  </div>
   <div class="grant-perms">
     <div class="field">
       <span class="label">Permissions</span>

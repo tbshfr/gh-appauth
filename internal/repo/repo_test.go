@@ -74,9 +74,20 @@ func TestValid(t *testing.T) {
 			t.Errorf("Valid(%q) = false", s)
 		}
 	}
-	for _, s := range []string{"acme/../../app", "acme/x/y", "acme/..", "../x", "acme/", "/web"} {
+	for _, s := range []string{"acme/../../app", "acme/x/y", "acme/..", "../x", "acme/", "/web", "acme/*"} {
 		if Valid(s) {
 			t.Errorf("Valid(%q) = true", s)
+		}
+	}
+}
+
+func TestOwnerScope(t *testing.T) {
+	if o, ok := OwnerScope("Acme-Corp/*"); !ok || o != "Acme-Corp" {
+		t.Fatalf("OwnerScope(Acme-Corp/*) = %q, %v", o, ok)
+	}
+	for _, s := range []string{"acme/web", "*/*", "-bad/*", "acme/**", "acme/", "acme"} {
+		if o, ok := OwnerScope(s); ok {
+			t.Errorf("OwnerScope(%q) = %q, true", s, o)
 		}
 	}
 }

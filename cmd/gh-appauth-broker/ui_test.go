@@ -459,3 +459,41 @@ func TestUISetupCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestUIOwnerTokens(t *testing.T) {
+	e := newEnv(t, nil)
+	u := newUIClient(t, e)
+	u.get("/ui/login")
+	u.post("/ui/login", url.Values{"password": {"correct horse battery"}})
+	u.get("/ui/clients/alice")
+
+	cfg, err := e.store.LoadConfig()
+	must(t, err)
+	var apiGrantID int64
+	for _, g := range cfg.Grants {
+		if g.Client == "alice" && g.App == "backend-bot" {
+			apiGrantID = g.ID
+		}
+	}
+	_, _, body := u.post("/ui/clients/alice/grants/"+itoa(apiGrantID), url.Values{
+		"app": {"backend-bot"}, "repos": {"acme/api-*"}, "perm_contents": {"write"}, "owner_tokens": {"on"},
+	})
+	if strings.Contains(body, flashErr) || !strings.Contains(body, `name="owner_tokens" checked`) {
+		t.Fatalf("enable owner_tokens: %s", body)
+	}
+	r := e.token(secretA, "acme/*", nil)
+	if r.code != 200 {
+		t.Fatalf("owner token after UI opt-in: %d %s", r.code, r.body)
+	}
+	_, dash := u.get("/ui/")
+	if !strings.Contains(dash, "acme/*") || !strings.Contains(dash, "2 repos") || !strings.Contains(dash, "acme/api-core") || strings.Contains(dash, r.tok.Token) {
+		t.Fatal("dashboard should show owner token repo list without the token value")
+	}
+
+	// Unchecking owner_tokens revokes the active owner token.
+	u.get("/ui/clients/alice")
+	u.post("/ui/clients/alice/grants/"+itoa(apiGrantID), url.Values{
+		"app": {"backend-bot"}, "repos": {"acme/api-*"}, "perm_contents": {"write"},
+	})
+	waitFor(t, func() bool { return !e.gh.TokenValid(r.tok.Token) })
+}

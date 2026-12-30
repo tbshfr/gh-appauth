@@ -80,7 +80,12 @@ func (g *ghClient) do(ctx context.Context, method, p, auth string, body any, out
 		return err
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	// Multi-repo access_tokens responses include full repository objects (up to
+	// 500 repos), which easily exceed 1 MiB.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return err
+	}
 	if resp.StatusCode/100 != 2 {
 		var m struct {
 			Message string `json:"message"`
@@ -161,8 +166,7 @@ type ghRepo struct {
 
 // installationRepos lists the repositories token can access.
 func (g *ghClient) installationRepos(ctx context.Context, token string) ([]ghRepo, error) {
-	// Each entry is a full repository object of several KB, and do reads at
-	// most 1 MB of a response.
+	// Keep each page modest; every entry is a full repository object of several KB.
 	const perPage = 50
 	var all []ghRepo
 	for page := 1; ; page++ {
@@ -186,8 +190,11 @@ type mintResult struct {
 	Permissions map[string]string `json:"permissions"`
 }
 
-func (g *ghClient) mint(ctx context.Context, app *appState, instID int64, repoName string, perms map[string]string) (*mintResult, error) {
-	body := map[string]any{"repositories": []string{repoName}}
+func (g *ghClient) mint(ctx context.Context, app *appState, instID int64, repos []string, perms map[string]string) (*mintResult, error) {
+	if len(repos) == 0 {
+		return nil, fmt.Errorf("refusing to mint token with no repositories")
+	}
+	body := map[string]any{"repositories": repos}
 	if len(perms) > 0 {
 		body["permissions"] = perms
 	}

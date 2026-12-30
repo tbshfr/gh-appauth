@@ -41,12 +41,13 @@ CREATE TABLE IF NOT EXISTS client_secrets (
 	last_used_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS grants (
-	id          INTEGER PRIMARY KEY,
-	client      TEXT NOT NULL REFERENCES clients(name) ON DELETE CASCADE,
-	app         TEXT NOT NULL REFERENCES apps(name),
-	repos       TEXT NOT NULL,
-	permissions TEXT NOT NULL DEFAULT '{}',
-	position    INTEGER NOT NULL
+	id           INTEGER PRIMARY KEY,
+	client       TEXT NOT NULL REFERENCES clients(name) ON DELETE CASCADE,
+	app          TEXT NOT NULL REFERENCES apps(name),
+	repos        TEXT NOT NULL,
+	permissions  TEXT NOT NULL DEFAULT '{}',
+	owner_tokens INTEGER NOT NULL DEFAULT 0,
+	position     INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tokens (
 	id             INTEGER PRIMARY KEY,
@@ -54,6 +55,7 @@ CREATE TABLE IF NOT EXISTS tokens (
 	client         TEXT NOT NULL,
 	app            TEXT NOT NULL,
 	repo           TEXT NOT NULL,
+	repos          TEXT NOT NULL DEFAULT '[]',
 	permissions    TEXT NOT NULL,
 	token          TEXT NOT NULL,
 	token_sha256   TEXT NOT NULL,
@@ -125,9 +127,15 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
-	if err := addColumn(db, "sessions", "user", `TEXT NOT NULL DEFAULT ''`); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("upgrade schema: %w", err)
+	for _, col := range []struct{ table, name, def string }{
+		{"sessions", "user", `TEXT NOT NULL DEFAULT ''`},
+		{"grants", "owner_tokens", `INTEGER NOT NULL DEFAULT 0`},
+		{"tokens", "repos", `TEXT NOT NULL DEFAULT '[]'`},
+	} {
+		if err := addColumn(db, col.table, col.name, col.def); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("upgrade schema: %w", err)
+		}
 	}
 	return &Store{db: db, path: path}, nil
 }
@@ -214,6 +222,7 @@ type GrantRow struct {
 	App         string
 	Repos       []string
 	Permissions map[string]string
+	OwnerTokens bool
 	Position    int
 }
 
@@ -295,14 +304,14 @@ func (s *Store) LoadConfig() (*ConfigRows, error) {
 		return nil, err
 	}
 
-	rows, err = s.db.Query(`SELECT id, client, app, repos, permissions, position FROM grants ORDER BY client, position, id`)
+	rows, err = s.db.Query(`SELECT id, client, app, repos, permissions, owner_tokens, position FROM grants ORDER BY client, position, id`)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var g GrantRow
 		var repos, perms string
-		if err := rows.Scan(&g.ID, &g.Client, &g.App, &repos, &perms, &g.Position); err != nil {
+		if err := rows.Scan(&g.ID, &g.Client, &g.App, &repos, &perms, &g.OwnerTokens, &g.Position); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -401,9 +410,9 @@ func (s *Store) AddGrant(g GrantRow) error {
 	if g.Permissions == nil {
 		g.Permissions = map[string]string{}
 	}
-	_, err := s.db.Exec(`INSERT INTO grants(client, app, repos, permissions, position)
-		VALUES(?,?,?,?, COALESCE((SELECT MAX(position)+1 FROM grants WHERE client=?), 0))`,
-		g.Client, g.App, mustJSON(g.Repos), mustJSON(g.Permissions), g.Client)
+	_, err := s.db.Exec(`INSERT INTO grants(client, app, repos, permissions, owner_tokens, position)
+		VALUES(?,?,?,?,?, COALESCE((SELECT MAX(position)+1 FROM grants WHERE client=?), 0))`,
+		g.Client, g.App, mustJSON(g.Repos), mustJSON(g.Permissions), g.OwnerTokens, g.Client)
 	return err
 }
 
@@ -411,8 +420,8 @@ func (s *Store) UpdateGrant(g GrantRow) error {
 	if g.Permissions == nil {
 		g.Permissions = map[string]string{}
 	}
-	res, err := s.db.Exec(`UPDATE grants SET app=?, repos=?, permissions=? WHERE id=? AND client=?`,
-		g.App, mustJSON(g.Repos), mustJSON(g.Permissions), g.ID, g.Client)
+	res, err := s.db.Exec(`UPDATE grants SET app=?, repos=?, permissions=?, owner_tokens=? WHERE id=? AND client=?`,
+		g.App, mustJSON(g.Repos), mustJSON(g.Permissions), g.OwnerTokens, g.ID, g.Client)
 	if err != nil {
 		return err
 	}
@@ -475,6 +484,7 @@ type TokenRow struct {
 	Client        string
 	App           string
 	Repo          string
+	Repos         []string
 	Permissions   map[string]string
 	Token         string
 	TokenSHA256   string
@@ -487,16 +497,17 @@ type TokenRow struct {
 	RevokedReason string
 }
 
-const tokenCols = `id, cache_key, client, app, repo, permissions, token, token_sha256, bot_name, bot_email, issued_at, expires_at, hits, COALESCE(revoked_at,0), revoked_reason`
+const tokenCols = `id, cache_key, client, app, repo, repos, permissions, token, token_sha256, bot_name, bot_email, issued_at, expires_at, hits, COALESCE(revoked_at,0), revoked_reason`
 
 func scanToken(sc interface{ Scan(...any) error }) (*TokenRow, error) {
 	var t TokenRow
-	var perms string
+	var repos, perms string
 	var ia, ea, ra int64
-	if err := sc.Scan(&t.ID, &t.CacheKey, &t.Client, &t.App, &t.Repo, &perms, &t.Token, &t.TokenSHA256,
+	if err := sc.Scan(&t.ID, &t.CacheKey, &t.Client, &t.App, &t.Repo, &repos, &perms, &t.Token, &t.TokenSHA256,
 		&t.BotName, &t.BotEmail, &ia, &ea, &t.Hits, &ra, &t.RevokedReason); err != nil {
 		return nil, err
 	}
+	_ = json.Unmarshal([]byte(repos), &t.Repos)
 	_ = json.Unmarshal([]byte(perms), &t.Permissions)
 	t.IssuedAt, t.ExpiresAt, t.RevokedAt = unix(ia), unix(ea), unix(ra)
 	return &t, nil
@@ -521,9 +532,13 @@ func (s *Store) HitToken(id int64) {
 // InsertToken stores a freshly minted token and drops rows that expired more
 // than a day ago (the request history keeps the long-term record).
 func (s *Store) InsertToken(t *TokenRow, now time.Time) error {
-	_, err := s.db.Exec(`INSERT INTO tokens(cache_key, client, app, repo, permissions, token, token_sha256, bot_name, bot_email, issued_at, expires_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		t.CacheKey, t.Client, t.App, t.Repo, mustJSON(t.Permissions), t.Token, t.TokenSHA256, t.BotName, t.BotEmail,
+	repos := t.Repos
+	if repos == nil {
+		repos = []string{}
+	}
+	_, err := s.db.Exec(`INSERT INTO tokens(cache_key, client, app, repo, repos, permissions, token, token_sha256, bot_name, bot_email, issued_at, expires_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		t.CacheKey, t.Client, t.App, t.Repo, mustJSON(repos), mustJSON(t.Permissions), t.Token, t.TokenSHA256, t.BotName, t.BotEmail,
 		t.IssuedAt.Unix(), t.ExpiresAt.Unix())
 	if err != nil {
 		return err

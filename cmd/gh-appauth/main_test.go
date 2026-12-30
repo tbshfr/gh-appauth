@@ -52,6 +52,8 @@ type fakeBroker struct {
 	n           int
 	slowPath    string // delayed by a second
 	repoCalls   int
+	ownerTokens bool
+	grants      []api.Grant
 }
 
 const testSecret = "gaa_test-secret"
@@ -77,7 +79,11 @@ func newFakeBroker(t *testing.T, useTLS bool) *fakeBroker {
 		}
 		switch r.URL.Path {
 		case "/v1/whoami":
-			json.NewEncoder(w).Encode(api.WhoAmI{Client: "tester", IP: "127.0.0.1", Grants: []api.Grant{{App: "a", Repos: []string{"acme/*"}}}})
+			grants := fb.grants
+			if grants == nil {
+				grants = []api.Grant{{App: "a", Repos: []string{"acme/*"}, OwnerTokens: fb.ownerTokens}}
+			}
+			json.NewEncoder(w).Encode(api.WhoAmI{Client: "tester", IP: "127.0.0.1", Grants: grants})
 		case "/v1/token":
 			fb.tokenCalls++
 			if fb.tokenStatus != 0 {
@@ -104,15 +110,18 @@ func newFakeBroker(t *testing.T, useTLS bool) *fakeBroker {
 			})
 		case "/v1/repos":
 			fb.repoCalls++
-			if r.URL.Query().Get("owner") != "acme" {
+			switch r.URL.Query().Get("owner") {
+			case "acme":
+				json.NewEncoder(w).Encode(api.RepoList{Repos: []api.Repo{
+					{FullName: "acme/api", DefaultBranch: "main", Private: true, App: "a"},
+					{FullName: "acme/old", DefaultBranch: "master", Archived: true, App: "a"},
+				}})
+			case "empty":
+				json.NewEncoder(w).Encode(api.RepoList{Repos: []api.Repo{}})
+			default:
 				w.WriteHeader(403)
 				json.NewEncoder(w).Encode(api.Error{Error: "no grant"})
-				return
 			}
-			json.NewEncoder(w).Encode(api.RepoList{Repos: []api.Repo{
-				{FullName: "acme/api", DefaultBranch: "main", Private: true, App: "a"},
-				{FullName: "acme/old", DefaultBranch: "master", Archived: true, App: "a"},
-			}})
 		case "/v1/invalidate":
 			var req api.InvalidateRequest
 			json.NewDecoder(r.Body).Decode(&req)

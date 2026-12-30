@@ -346,7 +346,7 @@ func cmdExec(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	var r string
 	if *repoArg != "" {
-		r, err = repo.ParseHost(*repoArg, cfg.GitHubHost())
+		r, err = parseTokenTarget(*repoArg, cfg.GitHubHost())
 	} else if v := cmp.Or(os.Getenv("GH_REPO"), os.Getenv("GH_APPAUTH_REPO")); v != "" {
 		r, err = repo.ParseHost(v, cfg.GitHubHost())
 	} else {
