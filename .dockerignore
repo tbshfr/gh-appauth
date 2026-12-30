@@ -1,0 +1,35 @@
+# VCS / CI
+.git
+.github
+
+# Local data and keys must not enter image layers
+*.db
+*.db-shm
+*.db-wal
+*.pem
+.env*
+oidc-secret
+data/
+.dev/
+
+# Build artifacts
+dist/
+/gh-appauth
+/gh-appauth.exe
+/gh-appauth-broker
+*.test
+coverage.out
+
+# Docker / compose / host deploy files
+Dockerfile
+.dockerignore
+compose.yaml
+compose.yml
+compose-example.yaml
+docker-compose.yml
+deploy/
+
+# Editor / OS noise
+.vscode/
+.idea/
+.DS_Store

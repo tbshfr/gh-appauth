@@ -11,7 +11,7 @@ To work on the admin UI, `scripts/dev.sh` runs the broker against the fake GitHu
 
 The broker's third-party dependencies are `modernc.org/sqlite`, a pure-Go SQLite with no cgo, so cross-compiling stays easy, and `golang.org/x/oauth2` and `github.com/coreos/go-oidc/v3` for single sign-on. The extension uses the standard library only.
 
-`scripts/release.sh [VERSION]` builds the release binaries into `dist/`.
+`scripts/release.sh [VERSION]` builds the release binaries into `dist/`. The container workflow (`.github/workflows/release-docker.yml`) builds tagged broker images for `linux/amd64` and `linux/arm64`, publishing both the tag and `latest` to GHCR.
 
 ## Layout
 
@@ -40,6 +40,8 @@ cmd/gh-appauth-broker/
   ui.go, ui/         admin UI (embedded templates and assets)
   oidc.go            admin UI single sign-on: flags, discovery, callback, groups
 deploy/              systemd unit, Caddyfile
+Dockerfile           distroless container image for the broker
+compose-example.yaml Docker Compose example for running behind a reverse proxy
 scripts/dev.sh       broker with seeded data for UI work
 scripts/e2e.sh       end-to-end test
 scripts/release.sh   release binaries

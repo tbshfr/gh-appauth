@@ -84,7 +84,7 @@ On the agent side, `git` calls the extension as a credential helper, and an opti
 
 ## Getting started
 
-Follow [docs/setup.md](docs/setup.md). You install the broker on a host you control, create a GitHub App, add the App and your clients in the admin UI, and then install the `gh` extension on each agent machine.
+Follow [docs/setup.md](docs/setup.md). You install the broker on a host you control (via systemd or the `ghcr.io/tbshfr/gh-appauth` container image), create a GitHub App, add the App and your clients in the admin UI, and then install the `gh` extension on each agent machine.
 
 ## Documentation
 
