@@ -27,6 +27,20 @@ The unit's `ExecStart` line sets the broker's flags, and the comments below it l
 
 The broker serves TLS with a self-signed certificate, and clients pin its fingerprint. To use your own certificate or a reverse proxy, see [TLS modes](broker.md#tls-modes) and [Running behind a reverse proxy](operations.md#running-behind-a-reverse-proxy).
 
+### Container
+
+The broker image is published at `ghcr.io/tbshfr/gh-appauth` (distroless, running as UID and GID `65532`, with the database in `/data`). The included [`compose-example.yaml`](../compose-example.yaml) binds the API and admin UI on loopback (`127.0.0.1:8443` and `127.0.0.1:8444`) for running behind an HTTPS reverse proxy. Set `GH_APPAUTH_BROKER_TRUSTED_PROXIES` in the Compose file to your reverse proxy's IP (or Docker bridge gateway `/32`) so `X-Forwarded-For` and `X-Forwarded-Proto` are trusted, then start it:
+
+```bash
+sudo install -d -m 0700 -o 65532 -g 65532 data
+docker compose -f compose-example.yaml run --rm gh-appauth-broker set-password
+docker compose -f compose-example.yaml up -d
+```
+
+Then open the admin UI at your reverse proxy's HTTPS URL.
+
+Pass other broker subcommands the same way, for example `check` (or `fingerprint` when the broker manages TLS itself with `GH_APPAUTH_BROKER_TLS=self`). If you use a Docker named volume instead of a bind mount, `/data` is already owned by `65532:65532` in the image.
+
 Keep the host's clock in sync. GitHub rejects App JWTs from a clock that's more than about a minute off.
 
 ## 2. Create a GitHub App

@@ -6,5 +6,6 @@
 *.db-wal
 *.db-shm
 *.pem
+oidc-secret
 data/
 /.dev/

@@ -40,12 +40,11 @@ Every flag can also be set from an environment variable named `GH_APPAUTH_BROKER
 
 A flag on the command line wins over the environment, and the environment wins over the built-in default. That includes `-db` and `-data-dir`: `-data-dir` on the command line beats `GH_APPAUTH_BROKER_DB`. A variable that is set but empty counts as unset. An invalid value stops the broker with an error that names the variable. A variable applies to every command with that flag, so `GH_APPAUTH_BROKER_TLS_CERT` also makes `fingerprint` show that certificate.
 
-This is handy in containers. For example, in a Docker Compose service:
+This is handy in containers. The broker image (`ghcr.io/tbshfr/gh-appauth`) defaults to `serve` with `GH_APPAUTH_BROKER_DATA_DIR=/data`, so in Docker Compose (see [`compose-example.yaml`](../compose-example.yaml)):
 
 ```yaml
-    command: ["gh-appauth-broker", "serve"]
+    image: ghcr.io/tbshfr/gh-appauth:latest
     environment:
-      GH_APPAUTH_BROKER_DATA_DIR: /data
       GH_APPAUTH_BROKER_UI_LISTEN: "off"
       GH_APPAUTH_BROKER_TOKENS_PER_MINUTE: "240"
 ```

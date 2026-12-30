@@ -1,0 +1,45 @@
+services:
+  gh-appauth-broker:
+    image: ghcr.io/tbshfr/gh-appauth:latest
+    container_name: gh-appauth-broker
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+    environment:
+      GH_APPAUTH_BROKER_LISTEN: ":8443"
+      # Separate listener so the reverse proxy can keep /ui/ away from agents.
+      # Leave unset to serve /ui/ on the API port, or set "off" to disable it.
+      GH_APPAUTH_BROKER_UI_LISTEN: ":8444"
+      # Reverse proxy terminates TLS. Set to "self" if exposing directly.
+      GH_APPAUTH_BROKER_TLS: "off"
+      # Set to your reverse proxy's IP (or Docker bridge gateway /32) so
+      # X-Forwarded-For and X-Forwarded-Proto are trusted.
+      # GH_APPAUTH_BROKER_TRUSTED_PROXIES: "172.18.0.1/32"
+      # Optional: raise per-client token rate limit (default 60).
+      # GH_APPAUTH_BROKER_TOKENS_PER_MINUTE: "240"
+
+      # Optional OIDC SSO for the admin UI (see docs/broker.md):
+      # GH_APPAUTH_BROKER_OIDC_ISSUER: "https://id.example.com"
+      # GH_APPAUTH_BROKER_OIDC_CLIENT_ID: "gh-appauth"
+      # GH_APPAUTH_BROKER_OIDC_CLIENT_SECRET_FILE: "/run/secrets/oidc-secret"
+      # GH_APPAUTH_BROKER_OIDC_REDIRECT_URL: "https://admin.broker.example.com/ui/oidc/callback"
+      # GH_APPAUTH_BROKER_OIDC_ALLOWED_GROUPS: "broker-admins"
+
+    ports:
+      - "127.0.0.1:8443:8443"
+      - "127.0.0.1:8444:8444"
+
+    volumes:
+      - ./data:/data
+      # - /etc/gh-appauth/oidc-secret:/run/secrets/oidc-secret:ro
+
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m

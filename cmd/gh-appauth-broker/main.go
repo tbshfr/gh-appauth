@@ -15,10 +15,10 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -558,18 +558,9 @@ func cmdSetPassword(args []string) error {
 		fmt.Fprintln(os.Stderr, "admin password removed; the admin UI now only accepts single sign-on (-oidc-issuer)")
 		return nil
 	}
-	pw, err := readPassword("New admin password: ")
+	pw, err := readNewPassword()
 	if err != nil {
 		return err
-	}
-	if isTerminal(os.Stdin) {
-		again, err := readPassword("Repeat: ")
-		if err != nil {
-			return err
-		}
-		if again != pw {
-			return errors.New("passwords do not match")
-		}
 	}
 	if len(pw) < 10 {
 		return errors.New("password must be at least 10 characters")
@@ -591,32 +582,72 @@ func cmdSetPassword(args []string) error {
 	return nil
 }
 
-func isTerminal(f *os.File) bool {
-	fi, err := f.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
-}
-
 var stdinReader = bufio.NewReader(os.Stdin)
 
-// readPassword reads one line from stdin, turning off echo with stty when
-// stdin is a terminal.
-func readPassword(prompt string) (string, error) {
+func readNewPassword() (string, error) {
 	tty := isTerminal(os.Stdin)
 	if tty {
-		fmt.Fprint(os.Stderr, prompt)
-		if err := stty("-echo"); err == nil {
-			defer func() { stty("echo"); fmt.Fprintln(os.Stderr) }()
+		var mu sync.Mutex
+		var restore func()
+		restored := false
+		reset := func() {
+			mu.Lock()
+			defer mu.Unlock()
+			if restore != nil && !restored {
+				restored = true
+				restore()
+				fmt.Fprintln(os.Stderr)
+			}
 		}
+		sigs := make(chan os.Signal, 1)
+		done := make(chan struct{})
+		// Register before disabling echo and unregister after restoring so
+		// SIGINT can't leave the terminal with echo off.
+		mu.Lock()
+		signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+		defer func() { signal.Stop(sigs); close(done) }()
+		go func() {
+			select {
+			case <-sigs:
+				reset()
+				os.Exit(130)
+			case <-done:
+			}
+		}()
+		r, err := disableEcho(os.Stdin)
+		if err == nil {
+			restore = r
+		}
+		mu.Unlock()
+		if err != nil {
+			return "", fmt.Errorf("disabling terminal echo: %w", err)
+		}
+		defer reset()
+	}
+	pw, err := readPasswordLine("New admin password: ", tty)
+	if err != nil {
+		return "", err
+	}
+	if tty {
+		fmt.Fprintln(os.Stderr)
+		again, err := readPasswordLine("Repeat: ", tty)
+		if err != nil {
+			return "", err
+		}
+		if again != pw {
+			return "", errors.New("passwords do not match")
+		}
+	}
+	return pw, nil
+}
+
+func readPasswordLine(prompt string, tty bool) (string, error) {
+	if tty {
+		fmt.Fprint(os.Stderr, prompt)
 	}
 	line, err := stdinReader.ReadString('\n')
 	if err != nil && !(errors.Is(err, io.EOF) && line != "") {
 		return "", fmt.Errorf("reading password: %w", err)
 	}
 	return strings.TrimRight(line, "\r\n"), nil
-}
-
-func stty(arg string) error {
-	cmd := exec.Command("stty", arg)
-	cmd.Stdin = os.Stdin
-	return cmd.Run()
 }
