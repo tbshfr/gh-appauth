@@ -20,6 +20,16 @@ var ownerRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
 // ValidOwner reports whether s is a user or organization login.
 func ValidOwner(s string) bool { return ownerRE.MatchString(s) }
 
+// OwnerScope reports whether s is "owner/*" for a valid owner, returning the
+// owner name.
+func OwnerScope(s string) (string, bool) {
+	owner, rest, ok := strings.Cut(s, "/")
+	if !ok || rest != "*" || !ValidOwner(owner) {
+		return "", false
+	}
+	return owner, true
+}
+
 // Valid reports whether s is a strict "owner/repo" name.
 func Valid(s string) bool {
 	if !nameRE.MatchString(s) {

@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tbshfr/gh-appauth/internal/api"
 )
 
 func TestAuthStatus(t *testing.T) {
@@ -250,7 +252,7 @@ func TestGrantedReposLimitsOwners(t *testing.T) {
 	for i := range 60 {
 		patterns = append(patterns, "org"+strings.Repeat("x", i)+"/*")
 	}
-	got := grantedRepos(bc, patterns)
+	_, got := grantedRepos(bc, []api.Grant{{Repos: patterns}})
 	if !slices.Equal(got, []string{"acme/api"}) {
 		t.Errorf("repos: %v", got)
 	}
@@ -258,5 +260,34 @@ func TestGrantedReposLimitsOwners(t *testing.T) {
 	defer fb.mu.Unlock()
 	if fb.repoCalls != maxAuthListOwners {
 		t.Errorf("%d listings, want %d", fb.repoCalls, maxAuthListOwners)
+	}
+}
+
+func TestAuthOwnerTokens(t *testing.T) {
+	fb, _ := shimEnv(t)
+	fb.mu.Lock()
+	fb.grants = []api.Grant{
+		{App: "a", Repos: []string{"acme/*"}, OwnerTokens: true},
+		{App: "a", Repos: []string{"empty/*"}, OwnerTokens: true},
+	}
+	fb.mu.Unlock()
+
+	out, errOut, err := shim(nil, "auth", "status", "--json", "hosts")
+	var got struct{ Hosts map[string][]authAccount }
+	if err != nil || json.Unmarshal([]byte(out), &got) != nil {
+		t.Fatalf("%q %q %v", out, errOut, err)
+	}
+	accs := got.Hosts["github.com"]
+	if len(accs) != 3 || accs[0].Login != "tester" || accs[1].Login != "acme/*" || accs[2].Login != "acme/api" {
+		t.Fatalf("accounts = %+v", accs)
+	}
+
+	if out, _, err = shim(nil, "auth", "token", "--hostname", "github.com", "--user", "acme/*"); err != nil || out != "ghs_tok1_acme_*\n" {
+		t.Fatalf("--user acme/*: %q %v", out, err)
+	}
+
+	var tokOut bytes.Buffer
+	if err := run([]string{"token", "acme/*"}, nil, &tokOut, io.Discard); err != nil || tokOut.String() != "ghs_tok1_acme_*\n" {
+		t.Fatalf("gh appauth token acme/*: %q %v", tokOut.String(), err)
 	}
 }

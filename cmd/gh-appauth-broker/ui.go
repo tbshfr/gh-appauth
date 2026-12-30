@@ -98,6 +98,7 @@ func newUI(b *Broker) *ui {
 		"permList":     permList,
 		"insecureHTTP": needsInsecureHTTP,
 		"permSummary":  permSummary,
+		"repoCount":    repoCount,
 		"uid":          func() string { return "u" + strconv.FormatUint(idSeq.Add(1), 36) },
 		"common":       func() []string { return commonPerms },
 		"noperms":      func() map[string]string { return map[string]string{} },
@@ -847,15 +848,15 @@ func (u *ui) deleteSecret(w http.ResponseWriter, r *http.Request, s *session) {
 	back(w, r, "/ui/clients/"+url.PathEscape(name), "Secret removed.", err)
 }
 
-func parseGrantForm(r *http.Request) (string, []string, map[string]string, error) {
+func parseGrantForm(r *http.Request) (string, []string, map[string]string, bool, error) {
 	app := r.PostFormValue("app")
 	repos := splitList(r.PostFormValue("repos"))
 	if len(repos) == 0 {
-		return "", nil, nil, errors.New("add at least one repo pattern")
+		return "", nil, nil, false, errors.New("add at least one repo pattern")
 	}
 	for _, p := range repos {
 		if err := validatePattern(p); err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, false, err
 		}
 	}
 	perms := map[string]string{}
@@ -867,27 +868,27 @@ func parseGrantForm(r *http.Request) (string, []string, map[string]string, error
 	for _, kv := range splitList(r.PostFormValue("perm_other")) {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok {
-			return "", nil, nil, fmt.Errorf("other permissions: %q should be name=level", kv)
+			return "", nil, nil, false, fmt.Errorf("other permissions: %q should be name=level", kv)
 		}
 		perms[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
 	if err := validatePerms(perms); err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, false, err
 	}
-	return app, repos, perms, nil
+	return app, repos, perms, r.PostFormValue("owner_tokens") == "on", nil
 }
 
 func (u *ui) saveGrant(w http.ResponseWriter, r *http.Request, s *session) {
 	name := r.PathValue("name")
 	err := func() error {
-		app, repos, perms, err := parseGrantForm(r)
+		app, repos, perms, ownerTokens, err := parseGrantForm(r)
 		if err != nil {
 			return err
 		}
 		if u.b.st.Load().apps[app] == nil {
 			return fmt.Errorf("unknown app %q", app)
 		}
-		g := GrantRow{Client: name, App: app, Repos: repos, Permissions: perms}
+		g := GrantRow{Client: name, App: app, Repos: repos, Permissions: perms, OwnerTokens: ownerTokens}
 		if idStr := r.PathValue("id"); idStr != "" {
 			g.ID, _ = strconv.ParseInt(idStr, 10, 64)
 			err = u.b.store.UpdateGrant(g)

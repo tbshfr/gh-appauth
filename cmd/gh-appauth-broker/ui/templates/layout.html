@@ -80,7 +80,7 @@
   {{range .Tokens}}
   <tr>
     <td class="nowrap"><a href="/ui/clients/{{.Client}}">{{.Client}}</a></td>
-    <td class="mono nowrap">{{.Repo}}</td>
+    <td class="nowrap"><span class="mono">{{.Repo}}</span>{{if .Repos}}{{$id := uid}}<div class="sub"><button type="button" class="perms-btn" popovertarget="{{$id}}">{{repoCount (len .Repos)}}</button><div class="perms-pop repos-pop" id="{{$id}}" popover><ul>{{range .Repos}}<li class="mono">{{.}}</li>{{end}}</ul></div></div>{{end}}</td>
     <td class="nowrap">{{.App}}</td>
     <td class="perms">{{template "permcell" (perms .Permissions)}}</td>
     <td class="mono muted nowrap">{{hint .Token}}</td>

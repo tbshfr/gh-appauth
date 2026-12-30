@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -34,6 +33,8 @@ const (
 	identityRetry = 5 * time.Minute
 
 	defaultTokensPerMinute = 60
+	// GitHub's POST /app/installations/{id}/access_tokens caps repositories at 500.
+	maxOwnerTokenRepos = 500
 )
 
 type Options struct {
@@ -88,8 +89,10 @@ type Broker struct {
 	st    atomic.Pointer[state]
 
 	// reloadMu serialises Reload so that the snapshot loaded last is also the
-	// one stored last.
+	// one stored last. stateMu coordinates state swaps and active-token scans
+	// with final token insertion so Reload cannot miss an in-flight mint.
 	reloadMu sync.Mutex
+	stateMu  sync.RWMutex
 
 	tokenLim *limiter
 	failLim  *limiter
@@ -179,29 +182,45 @@ func (b *Broker) Reload() error {
 	if err != nil {
 		return err
 	}
+	now := b.now()
+	var toRevoke []struct {
+		tok    *TokenRow
+		reason string
+	}
+	var markErr error
+	b.stateMu.Lock()
 	b.st.Store(st)
 	b.mu.Lock()
 	b.inst = map[string]instEntry{}
 	b.ids = map[string]*identity{}
 	b.mu.Unlock()
 
-	now := b.now()
 	toks, err := b.store.ActiveTokens(now)
+	if err == nil {
+		for _, t := range toks {
+			reason := staleReason(st, t)
+			if reason == "" {
+				continue
+			}
+			if markErr = b.store.MarkRevoked(t.ID, reason, now); markErr != nil {
+				break
+			}
+			toRevoke = append(toRevoke, struct {
+				tok    *TokenRow
+				reason string
+			}{t, reason})
+		}
+	}
+	b.stateMu.Unlock()
+
+	for _, r := range toRevoke {
+		go b.revokeAtGitHub(r.tok.Token, &RequestRow{TS: now, Event: "revoked", Client: r.tok.Client, Repo: r.tok.Repo, App: r.tok.App,
+			Perms: permString(r.tok.Permissions), Reason: r.reason})
+	}
 	if err != nil {
 		return err
 	}
-	for _, t := range toks {
-		reason := staleReason(st, t)
-		if reason == "" {
-			continue
-		}
-		if err := b.store.MarkRevoked(t.ID, reason, now); err != nil {
-			return err
-		}
-		go b.revokeAtGitHub(t.Token, &RequestRow{TS: now, Event: "revoked", Client: t.Client, Repo: t.Repo, App: t.App,
-			Perms: permString(t.Permissions), Reason: reason})
-	}
-	return nil
+	return markErr
 }
 
 // tokenKey identifies interchangeable tokens: same client, App, repo and
@@ -209,6 +228,10 @@ func (b *Broker) Reload() error {
 // under the same name does not keep serving the old App's tokens.
 func tokenKey(client string, app *appState, repoLower, perms string) string {
 	return strings.Join([]string{client, fmt.Sprintf("%s#%d", app.Name, app.AppID), repoLower, perms}, "|")
+}
+
+func ownerTokenKey(client string, app *appState, repoLower, scopeSig, perms string) string {
+	return strings.Join([]string{client, fmt.Sprintf("%s#%d", app.Name, app.AppID), repoLower, scopeSig, perms}, "|")
 }
 
 // staleReason says why st would no longer issue token t, or "" if it would.
@@ -221,16 +244,41 @@ func staleReason(st *state, t *TokenRow) string {
 	if app == nil {
 		return "app removed"
 	}
-	g := cl.grantFor(t.Repo)
-	if g == nil || g.App != t.App {
-		return "grant removed"
-	}
 	// The last key segment holds the permissions the token was requested
 	// with. t.Permissions is what GitHub reported, which can include extras
 	// such as metadata=read, so it can't be compared against the grant.
 	requested := t.CacheKey[strings.LastIndexByte(t.CacheKey, '|')+1:]
-	if t.CacheKey != tokenKey(t.Client, app, t.Repo, requested) {
-		return "app replaced"
+	var g *grantState
+	if owner, ok := repo.OwnerScope(t.Repo); ok {
+		var idx int
+		g, idx = cl.ownerGrantFor(owner)
+		if g == nil || g.App != t.App {
+			if g == nil && cl.hasGrantForOwner(owner) {
+				return "owner tokens disabled"
+			}
+			return "grant removed"
+		}
+		want := ownerTokenKey(t.Client, app, t.Repo, cl.ownerScopeSig(owner, idx), requested)
+		if t.CacheKey != want {
+			prefix := strings.Join([]string{t.Client, fmt.Sprintf("%s#%d", app.Name, app.AppID), t.Repo}, "|") + "|"
+			if !strings.HasPrefix(t.CacheKey, prefix) {
+				return "app replaced"
+			}
+			return "grant repos changed"
+		}
+		for _, r := range t.Repos {
+			if cl.grantFor(r) != g {
+				return "grant repos changed"
+			}
+		}
+	} else {
+		g = cl.grantFor(t.Repo)
+		if g == nil || g.App != t.App {
+			return "grant removed"
+		}
+		if t.CacheKey != tokenKey(t.Client, app, t.Repo, requested) {
+			return "app replaced"
+		}
 	}
 	if p, err := narrow(g.Perms, parsePermString(requested)); err != nil || permString(p) != requested {
 		return "grant permissions changed"
@@ -404,7 +452,7 @@ func (b *Broker) clientIP(r *http.Request) netip.Addr {
 	return ip
 }
 
-func (b *Broker) authenticate(w http.ResponseWriter, r *http.Request, ev *RequestRow) *clientState {
+func (b *Broker) authenticate(w http.ResponseWriter, r *http.Request, ev *RequestRow) (*clientState, [32]byte, netip.Addr) {
 	now := b.now()
 	ip := b.clientIP(r)
 	ev.IP = ip.String()
@@ -413,13 +461,13 @@ func (b *Broker) authenticate(w http.ResponseWriter, r *http.Request, ev *Reques
 		// Not audited: nothing here is authenticated, so a flood would
 		// otherwise grow the history and the log without bound.
 		writeJSON(w, http.StatusTooManyRequests, api.Error{Error: "too many failed authentication attempts"})
-		return nil
+		return nil, [32]byte{}, netip.Addr{}
 	}
 	secret, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	secret = strings.TrimSpace(secret)
 	if !ok || secret == "" {
 		b.fail(w, ev, http.StatusUnauthorized, "denied", "missing bearer secret")
-		return nil
+		return nil, [32]byte{}, netip.Addr{}
 	}
 	sum := sha256.Sum256([]byte(secret))
 	st := b.st.Load()
@@ -433,14 +481,14 @@ func (b *Broker) authenticate(w http.ResponseWriter, r *http.Request, ev *Reques
 	}
 	if match == nil || match.client.Disabled {
 		b.fail(w, ev, http.StatusUnauthorized, "denied", "unknown client secret")
-		return nil
+		return nil, [32]byte{}, netip.Addr{}
 	}
 	b.failLim.refund(limKey, now)
 	cl := match.client
 	ev.Client = cl.Name
 	if !cl.ipAllowed(ip) {
 		b.fail(w, ev, http.StatusForbidden, "denied", fmt.Sprintf("client %q is not allowed from %s", cl.Name, ip))
-		return nil
+		return nil, [32]byte{}, netip.Addr{}
 	}
 	b.mu.Lock()
 	touch := now.Sub(b.lastTouch[match.id]) > time.Minute
@@ -451,25 +499,25 @@ func (b *Broker) authenticate(w http.ResponseWriter, r *http.Request, ev *Reques
 	if touch {
 		b.store.TouchSecret(match.id, now)
 	}
-	return cl
+	return cl, sum, ip
 }
 
 func (b *Broker) handleWhoami(w http.ResponseWriter, r *http.Request) {
 	ev := &RequestRow{TS: b.now()}
-	cl := b.authenticate(w, r, ev)
+	cl, _, _ := b.authenticate(w, r, ev)
 	if cl == nil {
 		return
 	}
 	out := api.WhoAmI{Client: cl.Name, IP: ev.IP, Grants: []api.Grant{}}
 	for _, g := range cl.Grants {
-		out.Grants = append(out.Grants, api.Grant{App: g.App, Repos: g.Repos, Permissions: g.Perms})
+		out.Grants = append(out.Grants, api.Grant{App: g.App, Repos: g.Repos, Permissions: g.Perms, OwnerTokens: g.OwnerTokens})
 	}
 	writeJSON(w, 200, out)
 }
 
 func (b *Broker) handleInvalidate(w http.ResponseWriter, r *http.Request) {
 	ev := &RequestRow{TS: b.now()}
-	cl := b.authenticate(w, r, ev)
+	cl, _, _ := b.authenticate(w, r, ev)
 	if cl == nil {
 		return
 	}
@@ -532,7 +580,7 @@ func (b *Broker) lockKey(key string) func() {
 func (b *Broker) handleToken(w http.ResponseWriter, r *http.Request) {
 	now := b.now()
 	ev := &RequestRow{TS: now}
-	cl := b.authenticate(w, r, ev)
+	cl, secretSum, reqIP := b.authenticate(w, r, ev)
 	if cl == nil {
 		return
 	}
@@ -546,16 +594,33 @@ func (b *Broker) handleToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ev.Repo = req.Repository
-	if !repo.Valid(req.Repository) {
+	owner, isOwner := repo.OwnerScope(req.Repository)
+	if !isOwner && !repo.Valid(req.Repository) {
 		b.fail(w, ev, 400, "denied", fmt.Sprintf("invalid repository %q", req.Repository))
 		return
 	}
 	full := strings.ToLower(req.Repository)
 	ev.Repo = full
-	g := cl.grantFor(full)
-	if g == nil {
-		b.fail(w, ev, 403, "denied", fmt.Sprintf("client %q has no grant for %s", cl.Name, full))
-		return
+
+	var g *grantState
+	var grantIdx int
+	if isOwner {
+		owner = strings.ToLower(owner)
+		g, grantIdx = cl.ownerGrantFor(owner)
+		if g == nil {
+			if cl.hasGrantForOwner(owner) {
+				b.fail(w, ev, 403, "denied", fmt.Sprintf("client %q is not allowed owner tokens for %s", cl.Name, full))
+			} else {
+				b.fail(w, ev, 403, "denied", fmt.Sprintf("client %q has no grant for %s", cl.Name, full))
+			}
+			return
+		}
+	} else {
+		g = cl.grantFor(full)
+		if g == nil {
+			b.fail(w, ev, 403, "denied", fmt.Sprintf("client %q has no grant for %s", cl.Name, full))
+			return
+		}
 	}
 	st := b.st.Load()
 	app := st.apps[g.App]
@@ -572,37 +637,110 @@ func (b *Broker) handleToken(w http.ResponseWriter, r *http.Request) {
 	}
 	ev.Perms = permString(perms)
 
-	key := tokenKey(cl.Name, app, full, ev.Perms)
+	var key string
+	if isOwner {
+		key = ownerTokenKey(cl.Name, app, full, cl.ownerScopeSig(owner, grantIdx), ev.Perms)
+	} else {
+		key = tokenKey(cl.Name, app, full, ev.Perms)
+	}
 	unlock := b.lockKey(key)
 	defer unlock()
 
-	if t, err := b.store.CachedToken(key, now.Add(minCachedLife)); err != nil {
-		b.fail(w, ev, 500, "error", "database error: "+err.Error())
+	b.stateMu.RLock()
+	curSt := b.st.Load()
+	curCl := curSt.clients[cl.Name]
+	if curCl == nil || curCl.Disabled || !curSt.hasSecret(cl.Name, secretSum) {
+		b.stateMu.RUnlock()
+		b.fail(w, ev, http.StatusUnauthorized, "denied", "client removed or disabled")
 		return
-	} else if t != nil {
-		b.store.HitToken(t.ID)
+	}
+	if !curCl.ipAllowed(reqIP) {
+		b.stateMu.RUnlock()
+		b.fail(w, ev, http.StatusForbidden, "denied", fmt.Sprintf("client %q is not allowed from %s", cl.Name, reqIP))
+		return
+	}
+	cachedTok, cacheErr := b.store.CachedToken(key, now.Add(minCachedLife))
+	if cacheErr == nil && cachedTok != nil {
+		if reason := staleReason(curSt, cachedTok); reason != "" {
+			b.stateMu.RUnlock()
+			code := http.StatusForbidden
+			if reason == "client removed or disabled" {
+				code = http.StatusUnauthorized
+			}
+			b.fail(w, ev, code, "denied", reason)
+			return
+		}
+	}
+	b.stateMu.RUnlock()
+	if cacheErr != nil {
+		b.fail(w, ev, 500, "error", "database error: "+cacheErr.Error())
+		return
+	}
+	if cachedTok != nil {
+		b.store.HitToken(cachedTok.ID)
 		ev.Event, ev.Status, ev.Cached = "issued", 200, true
 		// Log what the token actually carries: with no permissions requested it
 		// gets the installation's full set, which only GitHub's response tells us.
-		ev.Perms = permString(t.Permissions)
+		ev.Perms = permString(cachedTok.Permissions)
+		if len(cachedTok.Repos) > 0 {
+			ev.Reason = repoCount(len(cachedTok.Repos))
+		}
 		b.audit(ev)
 		writeJSON(w, 200, api.TokenResponse{
-			Token: t.Token, ExpiresAt: t.ExpiresAt.UTC(), Repository: full, App: app.Name, Permissions: t.Permissions,
-			BotName: t.BotName, BotEmail: t.BotEmail, Cached: true,
+			Token: cachedTok.Token, ExpiresAt: cachedTok.ExpiresAt.UTC(), Repository: full, Repositories: cachedTok.Repos, App: app.Name, Permissions: cachedTok.Permissions,
+			BotName: cachedTok.BotName, BotEmail: cachedTok.BotEmail, Cached: true,
 		})
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), githubBudget)
 	defer cancel()
-	owner, name, _ := strings.Cut(full, "/")
-	instID, err := b.installation(ctx, app, owner, func() (int64, error) { return b.gh.installationID(ctx, app, full) })
-	if err != nil {
-		code, msg := ghFailure(err, app.Name, full)
-		b.fail(w, ev, code, eventFor(code), msg)
-		return
+	var instID int64
+	var repoNames, fullRepos []string
+	if isOwner {
+		var ghRepos []ghRepo
+		instID, ghRepos, err = b.listInstallationRepos(ctx, app, owner)
+		if err != nil {
+			code, msg := ghFailure(err, app.Name, full)
+			b.fail(w, ev, code, eventFor(code), msg)
+			return
+		}
+		for _, gr := range ghRepos {
+			rf := strings.ToLower(gr.FullName)
+			if o, _, ok := strings.Cut(rf, "/"); !ok || o != owner || !repo.Valid(gr.FullName) {
+				continue
+			}
+			// Match against this exact grant so repos shadowed by another grant aren't escalated.
+			if cl.grantFor(rf) == g {
+				fullRepos = append(fullRepos, rf)
+			}
+		}
+		slices.Sort(fullRepos)
+		fullRepos = slices.Compact(fullRepos)
+		if len(fullRepos) == 0 {
+			b.fail(w, ev, 403, "denied", fmt.Sprintf("client %q has no accessible repositories under %s for app %s", cl.Name, owner, app.Name))
+			return
+		}
+		if len(fullRepos) > maxOwnerTokenRepos {
+			b.fail(w, ev, 403, "denied", fmt.Sprintf("owner token for %s matches %d repositories, exceeding GitHub's limit of %d", full, len(fullRepos), maxOwnerTokenRepos))
+			return
+		}
+		for _, rf := range fullRepos {
+			_, name, _ := strings.Cut(rf, "/")
+			repoNames = append(repoNames, name)
+		}
+	} else {
+		var name string
+		owner, name, _ = strings.Cut(full, "/")
+		instID, err = b.installation(ctx, app, owner, func() (int64, error) { return b.gh.installationID(ctx, app, full) })
+		if err != nil {
+			code, msg := ghFailure(err, app.Name, full)
+			b.fail(w, ev, code, eventFor(code), msg)
+			return
+		}
+		repoNames = []string{name}
 	}
-	res, err := b.gh.mint(ctx, app, instID, name, perms)
+	res, err := b.gh.mint(ctx, app, instID, repoNames, perms)
 	if err != nil {
 		var ge *ghError
 		if errors.As(err, &ge) && ge.Status == 404 {
@@ -614,13 +752,37 @@ func (b *Broker) handleToken(w http.ResponseWriter, r *http.Request) {
 	}
 	botName, botEmail := b.identity(ctx, app, res.Token)
 	row := &TokenRow{
-		CacheKey: key, Client: cl.Name, App: app.Name, Repo: full, Permissions: res.Permissions,
+		CacheKey: key, Client: cl.Name, App: app.Name, Repo: full, Repos: fullRepos, Permissions: res.Permissions,
 		Token: res.Token, TokenSHA256: sha256Hex(res.Token), BotName: botName, BotEmail: botEmail,
 		IssuedAt: now, ExpiresAt: res.ExpiresAt,
 	}
-	if err := b.store.InsertToken(row, now); err != nil {
+	b.stateMu.RLock()
+	curSt = b.st.Load()
+	reason := staleReason(curSt, row)
+	if reason == "" && !curSt.hasSecret(cl.Name, secretSum) {
+		reason = "client secret removed"
+	}
+	if reason == "" && !curSt.clients[cl.Name].ipAllowed(reqIP) {
+		reason = fmt.Sprintf("client %q is not allowed from %s", cl.Name, reqIP)
+	}
+	var insertErr error
+	if reason == "" {
+		insertErr = b.store.InsertToken(row, now)
+	}
+	b.stateMu.RUnlock()
+	if reason != "" {
+		go b.revokeAtGitHub(res.Token, &RequestRow{TS: now, Event: "revoked", Client: cl.Name, Repo: full, App: app.Name,
+			Perms: permString(res.Permissions), Reason: reason})
+		code := http.StatusForbidden
+		if reason == "client removed or disabled" || reason == "client secret removed" {
+			code = http.StatusUnauthorized
+		}
+		b.fail(w, ev, code, "denied", reason)
+		return
+	}
+	if insertErr != nil {
 		// An unrecorded token could never be revoked, so don't hand it out.
-		msg := "database error: " + err.Error()
+		msg := "database error: " + insertErr.Error()
 		ev.Event, ev.Status, ev.Reason = "error", 500, msg
 		go b.revokeAtGitHub(res.Token, ev)
 		writeJSON(w, 500, api.Error{Error: msg})
@@ -628,9 +790,12 @@ func (b *Broker) handleToken(w http.ResponseWriter, r *http.Request) {
 	}
 	ev.Event, ev.Status = "issued", 200
 	ev.Perms = permString(res.Permissions)
+	if len(fullRepos) > 0 {
+		ev.Reason = repoCount(len(fullRepos))
+	}
 	b.audit(ev)
 	writeJSON(w, 200, api.TokenResponse{
-		Token: res.Token, ExpiresAt: res.ExpiresAt.UTC(), Repository: full, App: app.Name, Permissions: res.Permissions,
+		Token: res.Token, ExpiresAt: res.ExpiresAt.UTC(), Repository: full, Repositories: fullRepos, App: app.Name, Permissions: res.Permissions,
 		BotName: botName, BotEmail: botEmail,
 	})
 }
@@ -641,7 +806,7 @@ func (b *Broker) handleToken(w http.ResponseWriter, r *http.Request) {
 func (b *Broker) handleRepos(w http.ResponseWriter, r *http.Request) {
 	now := b.now()
 	ev := &RequestRow{TS: now}
-	cl := b.authenticate(w, r, ev)
+	cl, _, _ := b.authenticate(w, r, ev)
 	if cl == nil {
 		return
 	}
@@ -666,9 +831,7 @@ func (b *Broker) handleRepos(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !slices.Contains(apps, app) && slices.ContainsFunc(g.Repos, func(p string) bool {
-			ownerPat, _, _ := strings.Cut(p, "/")
-			ok, _ := path.Match(ownerPat, owner)
-			return ok
+			return ownerPatternMatches(p, owner)
 		}) {
 			apps = append(apps, app)
 		}
@@ -687,7 +850,7 @@ func (b *Broker) handleRepos(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	out := api.RepoList{Repos: []api.Repo{}}
 	for _, app := range apps {
-		repos, err := b.installationRepos(ctx, app, owner)
+		_, repos, err := b.listInstallationRepos(ctx, app, owner)
 		var ge *ghError
 		if errors.As(err, &ge) && ge.Status == 404 {
 			continue // this App isn't installed on owner
@@ -711,19 +874,26 @@ func (b *Broker) handleRepos(w http.ResponseWriter, r *http.Request) {
 	slices.SortFunc(out.Repos, func(a, b api.Repo) int {
 		return strings.Compare(strings.ToLower(a.FullName), strings.ToLower(b.FullName))
 	})
-	ev.Event, ev.Status, ev.Reason = "listed", 200, fmt.Sprintf("%d repos", len(out.Repos))
+	ev.Event, ev.Status, ev.Reason = "listed", 200, repoCount(len(out.Repos))
 	b.audit(ev)
 	writeJSON(w, 200, out)
 }
 
-// installationRepos lists every repository app's installation on owner can
+func repoCount(n int) string {
+	if n == 1 {
+		return "1 repo"
+	}
+	return fmt.Sprintf("%d repos", n)
+}
+
+// listInstallationRepos lists every repository app's installation on owner can
 // access, using a short-lived metadata token that is revoked right after.
 // That token never leaves the broker, so it isn't recorded with the issued
 // tokens.
-func (b *Broker) installationRepos(ctx context.Context, app *appState, owner string) ([]ghRepo, error) {
+func (b *Broker) listInstallationRepos(ctx context.Context, app *appState, owner string) (int64, []ghRepo, error) {
 	instID, err := b.installation(ctx, app, owner, func() (int64, error) { return b.gh.ownerInstallationID(ctx, app, owner) })
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	res, err := b.gh.mintListing(ctx, app, instID)
 	if err != nil {
@@ -731,7 +901,7 @@ func (b *Broker) installationRepos(ctx context.Context, app *appState, owner str
 		if errors.As(err, &ge) && ge.Status == 404 {
 			b.dropInstallation(app, owner)
 		}
-		return nil, err
+		return 0, nil, err
 	}
 	defer func() {
 		rctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -740,7 +910,8 @@ func (b *Broker) installationRepos(ctx context.Context, app *appState, owner str
 			fmt.Fprintf(os.Stderr, "gh-appauth-broker: revoking listing token of app %s: %v\n", app.Name, err)
 		}
 	}()
-	return b.gh.installationRepos(ctx, res.Token)
+	repos, err := b.gh.installationRepos(ctx, res.Token)
+	return instID, repos, err
 }
 
 func eventFor(code int) string {

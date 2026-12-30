@@ -10,14 +10,15 @@ type TokenRequest struct {
 }
 
 type TokenResponse struct {
-	Token       string            `json:"token"`
-	ExpiresAt   time.Time         `json:"expires_at"`
-	Repository  string            `json:"repository"`
-	App         string            `json:"app"`
-	Permissions map[string]string `json:"permissions"`
-	BotName     string            `json:"bot_name,omitempty"`
-	BotEmail    string            `json:"bot_email,omitempty"`
-	Cached      bool              `json:"cached"`
+	Token        string            `json:"token"`
+	ExpiresAt    time.Time         `json:"expires_at"`
+	Repository   string            `json:"repository"`
+	Repositories []string          `json:"repositories,omitempty"`
+	App          string            `json:"app"`
+	Permissions  map[string]string `json:"permissions"`
+	BotName      string            `json:"bot_name,omitempty"`
+	BotEmail     string            `json:"bot_email,omitempty"`
+	Cached       bool              `json:"cached"`
 }
 
 // InvalidateRequest tells the broker that GitHub rejected a token it issued,
@@ -30,6 +31,7 @@ type Grant struct {
 	App         string            `json:"app"`
 	Repos       []string          `json:"repos"`
 	Permissions map[string]string `json:"permissions,omitempty"`
+	OwnerTokens bool              `json:"owner_tokens,omitempty"`
 }
 
 type WhoAmI struct {

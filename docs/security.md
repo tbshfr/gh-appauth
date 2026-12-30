@@ -6,7 +6,7 @@ What the broker adds:
 
 - The App private key never leaves the broker host, so it can't be stolen from an agent machine.
 - Each client has its own secret, and you can revoke it in one place (the admin UI or the database). Revoking a client, removing or narrowing a grant, or replacing an App also revokes the affected live tokens at GitHub.
-- Permissions are capped per grant, and every token covers a single repo.
+- Permissions are capped per grant, and every token covers a single repo unless a grant explicitly opts in to owner tokens (`OWNER/*`), which are still restricted to the exact repositories that grant matches.
 - The audit log is central: JSON lines on stdout, plus request history in the admin UI. Tokens and secrets are never logged.
 - Optionally, a client's allowed source IPs or CIDRs make a copied secret useless from another address.
 - Repeated failed authentications from one address are rate limited, and a limited address is refused even with a valid secret.

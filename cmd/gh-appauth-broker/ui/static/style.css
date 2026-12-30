@@ -216,6 +216,9 @@ td.perms { min-width: 150px; white-space: nowrap; }
 .perms-pop .lvl { color: var(--muted); font-size: 12px; }
 .perms-pop .lvl.write { color: var(--accent); }
 .perms-pop .lvl.admin { color: var(--warn); }
+.repos-pop { max-height: 260px; overflow-y: auto; }
+.repos-pop ul { grid-template-columns: max-content; }
+.repos-pop li { display: block; color: var(--fg-2); font-size: 12.5px; }
 td.detail { min-width: 260px; }
 td .sub { margin-top: 1px; color: var(--muted); font-size: 12px; }
 td .mono { font-size: 12.5px; }
@@ -300,6 +303,10 @@ input[type=file]::file-selector-button {
 .grant-order { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--surface); border: 1px solid var(--line-strong); color: var(--fg-2); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .grant-order::before { content: counter(grant); }
 .grant-body { display: grid; grid-template-columns: minmax(220px, 1fr) 2fr; gap: 20px; padding: 16px; }
+.grant-repos { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.grant-repos .field { flex: 1; }
+.grant-repos .check { align-items: flex-start; }
+.grant-repos .check input { margin-top: 2px; }
 .grant-body textarea { flex: 1; min-height: 96px; }
 .grant-perms { display: grid; gap: 14px; align-content: start; }
 .perm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 6px; }

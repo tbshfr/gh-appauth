@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
@@ -113,9 +114,10 @@ type appState struct {
 }
 
 type grantState struct {
-	App   string
-	Repos []string // lowercased glob patterns
-	Perms map[string]string
+	App         string
+	Repos       []string // lowercased glob patterns
+	Perms       map[string]string
+	OwnerTokens bool
 }
 
 type clientState struct {
@@ -192,7 +194,7 @@ func buildState(c *ConfigRows) (*state, error) {
 		if len(g.Repos) == 0 {
 			errs = append(errs, fmt.Sprintf("client %s: grant for %s has no repos", g.Client, g.App))
 		}
-		gs := grantState{App: g.App, Perms: g.Permissions}
+		gs := grantState{App: g.App, Perms: g.Permissions, OwnerTokens: g.OwnerTokens}
 		for _, p := range g.Repos {
 			if err := validatePattern(p); err != nil {
 				errs = append(errs, fmt.Sprintf("client %s: %v", g.Client, err))
@@ -210,6 +212,16 @@ func buildState(c *ConfigRows) (*state, error) {
 	return st, nil
 }
 
+func (st *state) hasSecret(client string, sum [32]byte) bool {
+	matched := false
+	for i := range st.secrets {
+		if st.secrets[i].client.Name == client && subtle.ConstantTimeCompare(st.secrets[i].sum[:], sum[:]) == 1 {
+			matched = true
+		}
+	}
+	return matched
+}
+
 func (cl *clientState) grantFor(repoLower string) *grantState {
 	for i := range cl.Grants {
 		for _, p := range cl.Grants[i].Repos {
@@ -219,6 +231,75 @@ func (cl *clientState) grantFor(repoLower string) *grantState {
 		}
 	}
 	return nil
+}
+
+func ownerPatternMatches(pattern, owner string) bool {
+	ownerPat, _, _ := strings.Cut(pattern, "/")
+	ok, _ := path.Match(ownerPat, owner)
+	return ok
+}
+
+// ownerPatternCouldMatch also treats patterns whose slash sits inside a glob
+// construct (e.g. "acme[/]web" or "acme\/web") as potentially matching owner.
+func ownerPatternCouldMatch(pattern, owner string) bool {
+	ownerPat, _, _ := strings.Cut(pattern, "/")
+	ok, err := path.Match(ownerPat, owner)
+	return ok || err != nil || strings.HasSuffix(ownerPat, `\`)
+}
+
+func (cl *clientState) hasGrantForOwner(owner string) bool {
+	for i := range cl.Grants {
+		for _, p := range cl.Grants[i].Repos {
+			if ownerPatternMatches(p, owner) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (cl *clientState) ownerGrantFor(owner string) (*grantState, int) {
+	for i := range cl.Grants {
+		if !cl.Grants[i].OwnerTokens {
+			continue
+		}
+		for _, p := range cl.Grants[i].Repos {
+			if ownerPatternMatches(p, owner) {
+				return &cl.Grants[i], i
+			}
+		}
+	}
+	return nil, -1
+}
+
+// ownerScopeSig fingerprints the repo patterns in grants 0..idx that can match
+// owner, so any pattern or precedence change that could alter the repo set
+// invalidates live owner tokens on reload.
+func (cl *clientState) ownerScopeSig(owner string, idx int) string {
+	h := sha256.New()
+	for i := 0; i <= idx; i++ {
+		var pats []string
+		for _, p := range cl.Grants[i].Repos {
+			if ownerPatternCouldMatch(p, owner) {
+				pats = append(pats, p)
+			}
+		}
+		if len(pats) == 0 {
+			continue
+		}
+		sort.Strings(pats)
+		if i == idx {
+			h.Write([]byte("target:"))
+		} else {
+			h.Write([]byte("before:"))
+		}
+		for _, p := range pats {
+			h.Write([]byte(p))
+			h.Write([]byte{0})
+		}
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 func (cl *clientState) ipAllowed(ip netip.Addr) bool {

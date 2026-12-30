@@ -859,3 +859,239 @@ func TestInstallationReposPaginates(t *testing.T) {
 		t.Fatalf("got %d repos", len(repos))
 	}
 }
+
+func TestOwnerToken(t *testing.T) {
+	e := newEnv(t, nil)
+
+	if r := e.token(secretA, "acme/*", nil); r.code != 403 || !strings.Contains(r.err, "not allowed owner tokens") {
+		t.Fatalf("opt-in check: %d %q", r.code, r.err)
+	}
+	if r := e.token(secretA, "other/*", nil); r.code != 403 || !strings.Contains(r.err, "no grant") {
+		t.Fatalf("no grant: %d %q", r.code, r.err)
+	}
+
+	cfg, err := e.store.LoadConfig()
+	must(t, err)
+	var apiGrant GrantRow
+	for _, g := range cfg.Grants {
+		if g.Client == "alice" && g.App == "backend-bot" {
+			apiGrant = g
+		}
+	}
+	apiGrant.OwnerTokens = true
+	must(t, e.store.UpdateGrant(apiGrant))
+	must(t, e.b.Reload())
+
+	r := e.token(secretA, "ACME/*", nil)
+	if r.code != 200 {
+		t.Fatalf("code %d: %s", r.code, r.body)
+	}
+	e.noJWTErrors()
+	wantRepos := []string{"acme/api-auth", "acme/api-core"}
+	if r.tok.Repository != "acme/*" || !slices.Equal(r.tok.Repositories, wantRepos) || r.tok.App != "backend-bot" || r.tok.Cached {
+		t.Fatalf("unexpected response %+v", r.tok)
+	}
+	bodies := mintBodies(e.gh)
+	if len(bodies) != 2 {
+		t.Fatalf("want 2 mint calls (listing + owner token), got %d", len(bodies))
+	}
+	gotRepos := bodies[1]["repositories"].([]any)
+	if len(gotRepos) != 2 || gotRepos[0] != "api-auth" || gotRepos[1] != "api-core" {
+		t.Fatalf("minted repositories = %v", gotRepos)
+	}
+	if n := e.gh.CallCount("DELETE /installation/token"); n != 1 {
+		t.Fatalf("listing token revoked %d times, want 1", n)
+	}
+
+	r2 := e.token(secretA, "acme/*", nil)
+	if r2.code != 200 || !r2.tok.Cached || r2.tok.Token != r.tok.Token || !slices.Equal(r2.tok.Repositories, wantRepos) {
+		t.Fatalf("cache hit: %+v", r2.tok)
+	}
+	if len(mintBodies(e.gh)) != 2 {
+		t.Fatal("cached owner token called GitHub again")
+	}
+
+	// An earlier narrower grant must keep its repo out of a broader owner token.
+	must(t, e.store.CreateClient(ClientRow{Name: "carol"}))
+	must(t, e.store.AddSecret("carol", sha256Hex("gaa_secret-carol"), ""))
+	must(t, e.store.AddGrant(GrantRow{Client: "carol", App: "backend-bot", Repos: []string{"acme/api-auth"}, Permissions: map[string]string{"contents": "read"}}))
+	must(t, e.store.AddGrant(GrantRow{Client: "carol", App: "backend-bot", Repos: []string{"acme/*"}, Permissions: map[string]string{"contents": "write"}, OwnerTokens: true}))
+	must(t, e.b.Reload())
+
+	rc := e.token("gaa_secret-carol", "acme/*", nil)
+	if rc.code != 200 || !slices.Equal(rc.tok.Repositories, []string{"acme/api-core", "acme/web"}) {
+		t.Fatalf("shadowed repo leaked: code %d %+v", rc.code, rc.tok)
+	}
+
+	// Empty match must not fall through to an unrestricted installation token.
+	must(t, e.store.CreateClient(ClientRow{Name: "dave"}))
+	must(t, e.store.AddSecret("dave", sha256Hex("gaa_secret-dave"), ""))
+	must(t, e.store.AddGrant(GrantRow{Client: "dave", App: "backend-bot", Repos: []string{"acme/missing-*"}, OwnerTokens: true}))
+	must(t, e.b.Reload())
+	before := len(mintBodies(e.gh))
+	if rd := e.token("gaa_secret-dave", "acme/*", nil); rd.code != 403 || !strings.Contains(rd.err, "no accessible repositories") {
+		t.Fatalf("empty match: %d %q", rd.code, rd.err)
+	}
+	if len(mintBodies(e.gh)) != before+1 {
+		t.Fatalf("minted a token when no repos matched: %d calls", len(mintBodies(e.gh))-before)
+	}
+}
+
+func TestOwnerTokenRepoLimit(t *testing.T) {
+	keys(t)
+	names := make([]string, maxOwnerTokenRepos+1)
+	for i := range names {
+		names[i] = fmt.Sprintf("r%03d", i)
+	}
+	gh := fakegithub.New(&fakegithub.App{ID: 1, Slug: "s", PublicKey: &key1.PublicKey, Installations: []*fakegithub.Installation{
+		{ID: 7, Owner: "huge", Repos: names, Permissions: map[string]string{"metadata": "read", "contents": "read"}},
+	}})
+	ghSrv := httptest.NewServer(gh)
+	t.Cleanup(ghSrv.Close)
+
+	st, err := OpenStore(filepath.Join(t.TempDir(), "broker.db"))
+	must(t, err)
+	t.Cleanup(func() { st.Close() })
+	must(t, st.PutApp(AppRow{Name: "s", AppID: 1, PrivateKey: key1PEM}))
+	must(t, st.CreateClient(ClientRow{Name: "c"}))
+	must(t, st.AddSecret("c", sha256Hex("gaa_huge"), ""))
+	must(t, st.AddGrant(GrantRow{Client: "c", App: "s", Repos: []string{"huge/*"}, OwnerTokens: true}))
+	b, err := NewBroker(st, Options{GitHubAPI: ghSrv.URL, Log: io.Discard})
+	must(t, err)
+	e := &env{t: t, b: b, store: st, gh: gh, ghSrv: ghSrv, h: b.APIHandler(false)}
+
+	r := e.token("gaa_huge", "huge/*", nil)
+	if r.code != 403 || !strings.Contains(r.err, "limit of 500") {
+		t.Fatalf("over-limit owner token: %d %q", r.code, r.err)
+	}
+	if len(mintBodies(gh)) != 1 {
+		t.Fatalf("want only 1 listing mint, got %d", len(mintBodies(gh)))
+	}
+}
+
+func TestReloadRevokesOwnerToken(t *testing.T) {
+	e := newEnv(t, nil)
+	cfg, err := e.store.LoadConfig()
+	must(t, err)
+	var apiGrant GrantRow
+	for _, g := range cfg.Grants {
+		if g.Client == "alice" && g.App == "backend-bot" {
+			apiGrant = g
+		}
+	}
+	apiGrant.OwnerTokens = true
+	must(t, e.store.UpdateGrant(apiGrant))
+	must(t, e.b.Reload())
+
+	full := e.token(secretA, "acme/*", nil)
+	narrowed := e.token(secretA, "acme/*", map[string]string{"contents": "read"})
+	if full.code != 200 || narrowed.code != 200 {
+		t.Fatalf("mint: %d %d", full.code, narrowed.code)
+	}
+
+	revokesBefore := e.gh.CallCount("DELETE /installation/token")
+	must(t, e.b.Reload())
+	if e.gh.CallCount("DELETE /installation/token") != revokesBefore {
+		t.Fatal("unrelated reload revoked an owner token")
+	}
+
+	apiGrant.Permissions = map[string]string{"contents": "read"}
+	must(t, e.store.UpdateGrant(apiGrant))
+	must(t, e.b.Reload())
+	waitFor(t, func() bool { return !e.gh.TokenValid(full.tok.Token) })
+	if !e.gh.TokenValid(narrowed.tok.Token) {
+		t.Fatal("narrowed owner token was revoked")
+	}
+
+	// A glob whose slash sits inside [...] still shadows acme/api-core and must revoke.
+	must(t, e.store.AddGrant(GrantRow{Client: "alice", App: "backend-bot", Repos: []string{"acme[/]api-core"}, Permissions: map[string]string{"contents": "read"}}))
+	cfg, err = e.store.LoadConfig()
+	must(t, err)
+	var addedID int64
+	for _, g := range cfg.Grants {
+		if g.Client == "alice" && slices.Equal(g.Repos, []string{"acme[/]api-core"}) {
+			addedID = g.ID
+		}
+	}
+	for range 3 {
+		must(t, e.store.MoveGrant("alice", addedID, -1))
+	}
+	must(t, e.b.Reload())
+	waitFor(t, func() bool { return !e.gh.TokenValid(narrowed.tok.Token) })
+
+	must(t, e.store.DeleteGrant("alice", addedID))
+	must(t, e.b.Reload())
+
+	fresh := e.token(secretA, "acme/*", map[string]string{"contents": "read"})
+	if fresh.code != 200 {
+		t.Fatalf("fresh: %d %s", fresh.code, fresh.body)
+	}
+	apiGrant.OwnerTokens = false
+	must(t, e.store.UpdateGrant(apiGrant))
+	must(t, e.b.Reload())
+	waitFor(t, func() bool { return !e.gh.TokenValid(fresh.tok.Token) })
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestReloadRevokesInFlightOwnerToken(t *testing.T) {
+	inMint := make(chan struct{})
+	release := make(chan struct{})
+	var mints int
+	var mu sync.Mutex
+
+	e := newEnv(t, func(o *Options) {
+		o.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/access_tokens") {
+				mu.Lock()
+				mints++
+				n := mints
+				mu.Unlock()
+				if n == 2 { // second mint is the owner token (first is metadata listing)
+					close(inMint)
+					<-release
+				}
+			}
+			return http.DefaultTransport.RoundTrip(r)
+		})}
+	})
+
+	cfg, err := e.store.LoadConfig()
+	must(t, err)
+	var apiGrant GrantRow
+	for _, g := range cfg.Grants {
+		if g.Client == "alice" && g.App == "backend-bot" {
+			apiGrant = g
+		}
+	}
+	apiGrant.OwnerTokens = true
+	must(t, e.store.UpdateGrant(apiGrant))
+	must(t, e.b.Reload())
+
+	done := make(chan resp, 1)
+	go func() { done <- e.token(secretA, "acme/*", nil) }()
+
+	<-inMint
+	apiGrant.OwnerTokens = false
+	must(t, e.store.UpdateGrant(apiGrant))
+	must(t, e.b.Reload())
+	close(release)
+
+	r := <-done
+	if r.code != 403 || !strings.Contains(r.err, "owner tokens disabled") {
+		t.Fatalf("in-flight mint after reload: %d %q", r.code, r.err)
+	}
+	if toks, _ := e.store.ActiveTokens(e.b.now()); len(toks) != 0 {
+		t.Fatalf("stale in-flight token stored: %+v", toks)
+	}
+	// Wait for the background revocation and its audit write so TempDir cleanup doesn't race SQLite.
+	waitFor(t, func() bool {
+		if e.gh.CallCount("DELETE /installation/token") != 2 {
+			return false
+		}
+		rows, _ := e.store.Requests(RequestFilter{Event: "revoked"})
+		return len(rows) == 1
+	})
+}

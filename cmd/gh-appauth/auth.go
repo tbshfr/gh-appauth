@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tbshfr/gh-appauth/internal/api"
 	"github.com/tbshfr/gh-appauth/internal/repo"
 )
 
@@ -22,14 +24,18 @@ import (
 // works, and `gh auth token` to get a token for their own API calls. gh only
 // knows stored logins there, so the shim answers both for the broker's client.
 //
-// A token covers one repo and `gh auth token` has no argument for one, but it
-// does have --user. So every repo is also an account named OWNER/REPO.
+// A token normally covers one repo and `gh auth token` has no argument for
+// one, but it does have --user. So every repo is also an account named
+// OWNER/REPO, and grants with owner tokens enabled expose OWNER/*.
 
 // T3 Code (0.1.17) reads at most 8000 bytes of `gh auth status --json hosts`.
 const maxAuthStatusJSON = 7500
 
 // Each owner's listing counts toward the broker's limit on token requests.
 const maxAuthListOwners = 10
+
+// GitHub caps explicit repository lists on installation tokens at 500.
+const maxOwnerTokenRepos = 500
 
 // T3 Code gives `gh auth status` 5 seconds. A variable so tests can shorten it.
 var authStatusTimeout = 4 * time.Second
@@ -184,7 +190,7 @@ func checkClient(cfg *Config, user string) error {
 		return err
 	}
 	if !strings.EqualFold(user, who.Client) {
-		return fmt.Errorf("no account %s on %s; use %s or OWNER/REPO", user, cfg.GitHubHost(), who.Client)
+		return fmt.Errorf("no account %s on %s; use %s, OWNER/REPO or OWNER/*", user, cfg.GitHubHost(), who.Client)
 	}
 	return nil
 }
@@ -193,9 +199,9 @@ func authToken(cfg *Config, account string, stdout io.Writer) error {
 	var r string
 	var err error
 	if account != "" {
-		r, err = repo.ParseHost(account, cfg.GitHubHost())
+		r, err = parseTokenTarget(account, cfg.GitHubHost())
 	} else if r, err = shimRepo(cfg, nil); err == nil && r == "" {
-		err = errors.New("a token covers one repo and there is none here; use: gh auth token --user OWNER/REPO")
+		err = errors.New("a token covers one repo and there is none here; use: gh auth token --user OWNER/REPO (or OWNER/*)")
 	}
 	if err != nil {
 		return err
@@ -242,35 +248,66 @@ func authStatus(cfg *Config, asJSON, activeOnly bool, stdout, stderr io.Writer) 
 	}
 	accounts := []authAccount{main}
 	if err == nil && !activeOnly {
-		var patterns []string
-		for _, g := range who.Grants {
-			patterns = append(patterns, g.Repos...)
-		}
 		size := 200
-		for _, r := range grantedRepos(bc, patterns) {
-			a := authAccount{State: "success", Host: host, Login: r}
+		add := func(login string) bool {
+			a := authAccount{State: "success", Host: host, Login: login}
 			b, _ := json.Marshal(a)
 			if size += len(b) + 1; size > maxAuthStatusJSON {
 				fmt.Fprintf(stderr, "gh-appauth: more repos than fit; `gh auth token --user OWNER/REPO` works for all of them\n")
-				break
+				return false
 			}
 			accounts = append(accounts, a)
+			return true
+		}
+		var ownerScopes []string
+		for _, g := range who.Grants {
+			if !g.OwnerTokens {
+				continue
+			}
+			for _, p := range g.Repos {
+				o, _, _ := strings.Cut(strings.ToLower(p), "/")
+				if repo.ValidOwner(o) && !slices.Contains(ownerScopes, o) {
+					ownerScopes = append(ownerScopes, o)
+				}
+			}
+		}
+		listed, repoNames := grantedRepos(bc, who.Grants)
+		fit := true
+		for _, o := range ownerScopes {
+			if repos, ok := listed[o]; ok && !ownerGrantHasRepos(who.Grants, o, repos) {
+				continue
+			}
+			if !add(o + "/*") {
+				fit = false
+				break
+			}
+		}
+		if fit {
+			for _, r := range repoNames {
+				if !add(r) {
+					break
+				}
+			}
 		}
 	}
 	return json.NewEncoder(stdout).Encode(map[string]any{"hosts": map[string]any{host: accounts}})
 }
 
-// grantedRepos lists the repos matching the grant patterns, without archived
-// ones. Owners that can't be listed in time are left out: their tokens still
-// work.
-func grantedRepos(bc *brokerClient, patterns []string) []string {
+// grantedRepos lists the repos matching the grant patterns, returning both the
+// raw broker listing per owner (so owner scopes can drop known-empty ones) and
+// the non-archived repo names.
+func grantedRepos(bc *brokerClient, grants []api.Grant) (map[string][]api.Repo, []string) {
 	var owners []string
-	for _, p := range patterns {
-		o, _, _ := strings.Cut(strings.ToLower(p), "/")
-		if repo.ValidOwner(o) && !slices.Contains(owners, o) && len(owners) < maxAuthListOwners {
-			owners = append(owners, o)
+	for _, g := range grants {
+		for _, p := range g.Repos {
+			o, _, _ := strings.Cut(strings.ToLower(p), "/")
+			if repo.ValidOwner(o) && !slices.Contains(owners, o) && len(owners) < maxAuthListOwners {
+				owners = append(owners, o)
+			}
 		}
 	}
+	raw := make([][]api.Repo, len(owners))
+	ok := make([]bool, len(owners))
 	lists := make([][]string, len(owners))
 	var wg sync.WaitGroup
 	for i, o := range owners {
@@ -279,6 +316,7 @@ func grantedRepos(bc *brokerClient, patterns []string) []string {
 			if err != nil {
 				return
 			}
+			raw[i], ok[i] = l.Repos, true
 			for _, r := range l.Repos {
 				if !r.Archived {
 					lists[i] = append(lists[i], r.FullName)
@@ -287,5 +325,58 @@ func grantedRepos(bc *brokerClient, patterns []string) []string {
 		})
 	}
 	wg.Wait()
-	return slices.Concat(lists...)
+	byOwner := make(map[string][]api.Repo, len(owners))
+	for i, o := range owners {
+		if ok[i] {
+			byOwner[o] = raw[i]
+		}
+	}
+	return byOwner, slices.Concat(lists...)
+}
+
+// ownerGrantHasRepos mirrors the broker's first-grant rule and 500-repo cap so
+// status does not advertise OWNER/* when minting is known to fail.
+func ownerGrantHasRepos(grants []api.Grant, owner string, repos []api.Repo) bool {
+	targetIdx := -1
+	for i, g := range grants {
+		if !g.OwnerTokens {
+			continue
+		}
+		for _, p := range g.Repos {
+			ownerPat, _, _ := strings.Cut(strings.ToLower(p), "/")
+			if ok, _ := path.Match(ownerPat, owner); ok {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx >= 0 {
+			break
+		}
+	}
+	if targetIdx < 0 {
+		return false
+	}
+	matched := 0
+	for _, r := range repos {
+		if r.App != grants[targetIdx].App {
+			continue
+		}
+		rf := strings.ToLower(r.FullName)
+		for i, g := range grants {
+			hit := false
+			for _, p := range g.Repos {
+				if ok, _ := path.Match(strings.ToLower(p), rf); ok {
+					hit = true
+					break
+				}
+			}
+			if hit {
+				if i == targetIdx {
+					matched++
+				}
+				break
+			}
+		}
+	}
+	return matched > 0 && matched <= maxOwnerTokenRepos
 }

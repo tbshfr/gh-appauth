@@ -12,13 +12,13 @@ A GitHub App fits better. It doesn't use a seat, commits and pull requests show 
 
 With gh-appauth the key stays on the broker. An agent only holds a client secret, and that secret only gets tokens for the repos and permissions you granted it.
 
-So if your agent goes haywire, it can't open issues or comment under your name, and it can't touch repos you didn't grant it. GitHub enforces this: each token works for one repo and never acts as you.
+So if your agent goes haywire, it can't open issues or comment under your name, and it can't touch repos you didn't grant it. GitHub enforces this: tokens never act as you, and each covers a single repo unless you opt a grant in to owner tokens (`OWNER/*`), which are still restricted to that grant's repos.
 
 ## What it does
 
 - Agents keep using plain `git` and `gh`. `git clone`, `git push` and `gh pr create` work unchanged, and commits show up as the App's bot in any repo that doesn't set its own `user.name` and `user.email`.
 - Each client has an ordered list of grants. A grant matches repos by glob (`acme/api-*`), picks an App, and caps the permissions. The first matching grant wins.
-- Every token covers a single repo and expires within an hour.
+- Every token covers a single repo by default (grants can opt in to `OWNER/*` tokens scoped to their matching repos) and expires within an hour.
 - Revocation happens in one place. Disabling a client, narrowing a grant or replacing an App revokes the affected live tokens at GitHub right away.
 - Every request is logged, including the ones the broker refused and why. You get JSON lines on stdout and a request history in the admin UI.
 - You can restrict a client to source IPs or CIDRs, so a copied secret is useless from anywhere else.
@@ -77,7 +77,7 @@ The repo builds two programs:
 
 | Binary | What it is |
 |---|---|
-| `gh-appauth-broker` | A small HTTP service with an admin web UI. It keeps the App keys in SQLite and issues short-lived installation tokens, each limited to one repo. Its only third-party dependency is a pure-Go SQLite. |
+| `gh-appauth-broker` | A small HTTP service with an admin web UI. It keeps the App keys in SQLite and issues short-lived installation tokens, limited to one repo (or an opt-in grant's repos for `OWNER/*`). Its only third-party dependency is a pure-Go SQLite. |
 | `gh-appauth` | A `gh` CLI extension (`gh appauth …`) that sets up `git` as a credential helper and wraps `gh` so both fetch tokens from the broker. It uses the Go standard library only. |
 
 On the agent side, `git` calls the extension as a credential helper, and an optional `gh` wrapper (the shim) works out which repo a command is for and sets `GH_TOKEN`. The extension caches tokens locally and reuses them while they have more than 10 minutes left, so most commands don't reach the broker at all.
