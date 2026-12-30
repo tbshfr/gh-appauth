@@ -87,6 +87,32 @@ document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
   });
 });
 
+const drawer = document.getElementById("nav-drawer");
+const navOpen = document.querySelector("[data-nav-open]");
+if (drawer && navOpen) {
+  const mq = matchMedia("(max-width: 860px)");
+  const setOpen = (open) => {
+    const active = open && mq.matches;
+    document.body.classList.toggle("nav-open", active);
+    navOpen.setAttribute("aria-expanded", String(active));
+    drawer.inert = mq.matches && !active;
+    if (active) drawer.querySelector("[data-nav-close]")?.focus();
+  };
+  drawer.inert = mq.matches;
+  navOpen.addEventListener("click", () => setOpen(!document.body.classList.contains("nav-open")));
+  document.querySelectorAll("[data-nav-close]").forEach((el) => el.addEventListener("click", () => {
+    setOpen(false);
+    navOpen.focus();
+  }));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && document.body.classList.contains("nav-open")) {
+      setOpen(false);
+      navOpen.focus();
+    }
+  });
+  mq.addEventListener("change", () => setOpen(false));
+}
+
 function shellQuote(s) {
   return /^[\w@%+=:,./~-]+$/.test(s) ? s : "'" + s.replace(/'/g, `'\\''`) + "'";
 }
